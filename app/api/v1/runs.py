@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 
 from app.db import session as db_session
-from app.db.models import Alert, DiagnosticRun, HitlAuditLog, ToolExecution
+from app.db.models import Alert, AlertDispatch, DiagnosticRun, HitlAuditLog, ToolExecution
 from app.schemas.common import ApiResponse
 
 router = APIRouter(prefix="/runs", tags=["runs"])
@@ -68,6 +68,11 @@ class HitlItem(BaseModel):
 
 class RunDetailData(BaseModel):
     run: RunSummary
+    input_tokens: int = 0
+    output_tokens: int = 0
+    delivery_count: int | None = None
+    queue_ms: int | None = None
+    experts: list[str] = Field(default_factory=list)
     tool_executions: List[ToolExecItem]
     hitl_audit: List[HitlItem]
 
@@ -112,7 +117,7 @@ def _degraded() -> ApiResponse[RunListData]:
 async def list_runs(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
-    status: Optional[str] = Query(None, description="按状态过滤: RUNNING/SUCCESS/FAILED/WAITING_HITL"),
+    status: Optional[str] = Query(None, description="按状态过滤: QUEUED/RUNNING/SUCCESS/FAILED/WAITING_HITL"),
 ) -> ApiResponse[RunListData]:
     if not db_session.persistence_enabled:
         return _degraded()
@@ -185,7 +190,14 @@ async def get_run(run_id: str) -> ApiResponse[RunDetailData]:
                 )
             ).scalars().all()
 
+            job = await sess.get(AlertDispatch, run_id)
+            queue_ms = None
+            if job and job.started_at:
+                queue_ms = max(0, int((job.started_at - r.created_at).total_seconds() * 1000))
             detail = RunDetailData(
+                input_tokens=r.input_tokens, output_tokens=r.output_tokens,
+                delivery_count=job.delivery_count if job else None,
+                experts=job.experts if job else [], queue_ms=queue_ms,
                 run=RunSummary(
                     run_id=r.id,
                     session_id=r.session_id,

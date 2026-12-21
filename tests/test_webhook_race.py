@@ -1,150 +1,131 @@
-"""webhook 并发竞态测试: 同 fingerprint 告警并发到达时不得双跑诊断.
-
-场景: Alertmanager 重试/分组把同 fingerprint 告警在极短时间内重复投递.
-期望: 去重窗口生效 — 只触发一次诊断 (第一次落库前第二次查询的竞态窗口
-需要 recently_diagnosed 侧有保护, 否则两个请求都查到 None 双跑).
-
-这里用 asyncio.gather 模拟并发, 每个请求用独立 TestClient (同一线程循环).
-"""
-
-from __future__ import annotations
+"""用真实异步 HTTP 竞争数据库事务，避免串行客户端掩盖重复调度。"""
 
 import asyncio
-from typing import Any, AsyncIterator, Dict, List
+from datetime import datetime, timedelta, timezone
 
+import httpx
 import pytest
-from fastapi.testclient import TestClient
-from sqlalchemy import select
+from fastapi import FastAPI
+from prometheus_client import REGISTRY
+from sqlalchemy import select, update
 
-import app.api.v1.webhook as webhook_mod
-import app.db.session as db_session
+import app.api.v1.webhook as webhook
+import app.db.session as db
 from app.db.models import Alert, DiagnosticRun
-from app.db.persistence import persistence
 
 
-@pytest.fixture(autouse=True)
-def _fresh_db(tmp_path):
-    db_session.reset_for_tests(f"sqlite+aiosqlite:///{tmp_path}/race.db")
-    yield
-    db_session.reset_for_tests()
-    import os
+@pytest.fixture
+async def client(monkeypatch, tmp_path):
+    monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path}/race.db")
+    db.reset_for_tests()
+    assert await db.init_db()
+    monkeypatch.setattr(webhook, "HISTORY_FILE", tmp_path / "history.jsonl")
 
-    os.environ.pop("DATABASE_URL", None)
-
-
-@pytest.fixture()
-def slow_stream(monkeypatch):
-    """诊断流慢一点, 放大竞态窗口."""
-
-    async def _fake(query: str, session_id: str = "") -> AsyncIterator[Dict[str, Any]]:
-        await asyncio.sleep(0.05)
-        yield {"type": "report", "data": {"report": "r"}}
-
-    monkeypatch.setattr(webhook_mod.aiops_service, "stream_diagnose", _fake)
-    return _fake
+    app = FastAPI()
+    app.include_router(webhook.router)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as c:
+            yield c
+    finally:
+        await db.close_db()
 
 
-def _payload(fingerprint: str) -> Dict[str, Any]:
-    return {
-        "version": "4",
-        "status": "firing",
-        "alerts": [
-            {
-                "status": "firing",
-                "labels": {
-                    "alertname": "FlappingAlert",
-                    "severity": "critical",
-                    "instance": "node-1:9100",
-                },
-                "startsAt": "2026-08-27T08:00:00Z",
-                "fingerprint": fingerprint,
-            }
-        ],
-    }
+async def send(client, *keys):
+    alerts = [
+        {
+            "fingerprint": key,
+            "status": "firing" if key else "resolved",
+            "labels": {"alertname": "HighLatency", "instance": "example"},
+        }
+        for key in keys
+    ]
+    response = await client.post("/webhook/alertmanager", json={"alerts": alerts})
+    assert response.status_code == 200
+    return response.json()
 
 
-async def _count_rows(model) -> int:
-    async with db_session.get_session() as sess:
-        return len(list((await sess.execute(select(model))).scalars().all()))
+async def test_parallel_firing_claims_once(client):
+    def admissions(reason):
+        return REGISTRY.get_sample_value("aiops_alert_admissions_total", {"reason": reason}) or 0
+
+    created, active = admissions("created"), admissions("active")
+    responses = await asyncio.gather(*(send(client, "same") for _ in range(32)))
+    async with db.get_session() as s:
+        alert = (await s.scalars(select(Alert))).one()
+        runs = (await s.scalars(select(DiagnosticRun))).all()
+        assert alert.occurrence_count == 32
+        assert len(runs) == 1 and runs[0].alert_id == alert.id
+        assert {r["decisions"][0]["run_id"] for r in responses} == {runs[0].id}
+    assert admissions("created") - created == 1
+    assert admissions("active") - active == 31
+    assert sum(len(r["triggered"]) for r in responses) == 1
+    assert sum(len(r["skipped"]) for r in responses) == 31
 
 
-async def test_same_fingerprint_duplicate_in_one_payload(slow_stream):
-    """同一 payload 内两条相同 fingerprint 的 firing 告警 → 只诊断一次."""
-    payload = {
-        "version": "4",
-        "status": "firing",
-        "alerts": [
-            {
-                "status": "firing",
-                "labels": {
-                    "alertname": "FlappingAlert",
-                    "severity": "critical",
-                    "instance": "node-1:9100",
-                },
-                "startsAt": "2026-08-27T08:00:00Z",
-                "fingerprint": "fp-same",
-            },
-            {
-                "status": "firing",
-                "labels": {
-                    "alertname": "FlappingAlert",
-                    "severity": "critical",
-                    "instance": "node-1:9100",
-                },
-                "startsAt": "2026-08-27T08:00:05Z",
-                "fingerprint": "fp-same",
-            },
-        ],
-    }
-
-    from app.main import app
-
-    client = TestClient(app)
-    resp = client.post("/api/v1/webhook/alertmanager", json=payload)
-    assert resp.status_code == 200
-    body = resp.json()
-    # 第二条应被去重跳过 (同 payload 内)
-    assert len(body["triggered"]) == 1, body
-    assert any("dedup" in s for s in body["skipped"]), body
+async def test_same_fingerprint_duplicate_in_one_payload(client):
+    prefix = "a" * 255
+    result = await send(client, prefix + "b", "", prefix + "c", prefix + "b")
+    decisions = result["decisions"]
+    assert [d["index"] for d in decisions] == list(range(4))
+    assert [d["reason"] for d in decisions] == ["created", "skipped", "created", "batch"]
+    assert decisions[0]["run_id"] == decisions[3]["run_id"] != decisions[2]["run_id"]
+    assert len(result["triggered"]) == 2
+    assert any("dedup" in s for s in result["skipped"])
+    async with db.get_session() as s:
+        assert sorted(await s.scalars(select(Alert.occurrence_count))) == [1, 2]
 
 
-async def test_two_rapid_requests_same_fingerprint(slow_stream):
-    """背靠背两次请求同 fingerprint → 第二次必须被去重."""
-    from app.main import app
+@pytest.mark.parametrize("window,age,repeat", [(900, 899, False), (900, 900, True), (0, 0, True)])
+async def test_window_expiry_allows_re_diagnosis(client, monkeypatch, window, age, repeat):
+    from app.db import dispatch
 
-    client = TestClient(app)
-    r1 = client.post("/api/v1/webhook/alertmanager", json=_payload("fp-rapid"))
-    r2 = client.post("/api/v1/webhook/alertmanager", json=_payload("fp-rapid"))
-
-    assert len(r1.json()["triggered"]) == 1
-    assert r2.json()["triggered"] == [], r2.json()
-    assert any("dedup" in s for s in r2.json()["skipped"])
-
-    assert await _count_rows(DiagnosticRun) == 1
-    assert await _count_rows(Alert) == 1
-
-
-async def test_window_expiry_allows_re_diagnosis(slow_stream):
-    """窗口过期后同 fingerprint 必须允许重新诊断 (否则永久去重 = 持续故障失明)."""
-    from datetime import datetime, timedelta, timezone
-
-    from app.main import app
-
-    client = TestClient(app)
-    r1 = client.post("/api/v1/webhook/alertmanager", json=_payload("fp-expire"))
-    assert len(r1.json()["triggered"]) == 1
-
-    # 把唯一一条 run 的 created_at 拨回窗口外 (默认窗口 900s)
-    async with db_session.get_session() as sess:
-        from sqlalchemy import update
-
-        await sess.execute(
-            update(DiagnosticRun).values(
-                created_at=datetime.now(timezone.utc) - timedelta(seconds=2000)
-            )
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr(dispatch, "_utcnow", lambda: now)
+    monkeypatch.setattr(webhook.settings, "alert_dedupe_window_sec", window)
+    first = await send(client, "rapid")
+    async with db.get_session() as s:
+        await s.execute(
+            update(DiagnosticRun).values(created_at=now - timedelta(seconds=age), status="SUCCESS")
         )
-        await sess.commit()
+        await s.commit()
+    second = await send(client, "rapid")
+    assert bool(second["triggered"]) is repeat
+    assert (first["decisions"][0]["session_id"] != second["decisions"][0]["session_id"]) is repeat
+    if not repeat:
+        assert second["decisions"][0]["reason"] == "window"
 
-    r2 = client.post("/api/v1/webhook/alertmanager", json=_payload("fp-expire"))
-    assert len(r2.json()["triggered"]) == 1, r2.json()  # 重新触发
-    assert await _count_rows(DiagnosticRun) == 2
+
+async def test_no_fallback_on_uncertain_commit(client, monkeypatch):
+    async def fail(**kwargs):
+        raise RuntimeError("提交结果未知")
+
+    monkeypatch.setattr(webhook, "admit_alert", fail)
+    name = "aiops_alert_write_failures_total"
+    labels = {"target": "admission"}
+    before = REGISTRY.get_sample_value(name, labels) or 0
+    response = await client.post("/webhook/alertmanager", json={"alerts": [{"fingerprint": "x"}]})
+    assert REGISTRY.get_sample_value(name, labels) - before == 1
+    assert response.status_code == 503
+    assert "提交结果未知" not in response.text
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"fingerprint": "invalid\x00id"},
+        {"annotations": {"summary": "invalid\x00summary"}},
+        {"labels": {"severity": ["critical"]}},
+    ],
+)
+async def test_invalid_batch_rejected_before_writes(client, invalid):
+    response = await client.post(
+        "/webhook/alertmanager",
+        json={
+            "alerts": [{"fingerprint": "ok"}, invalid],
+        },
+    )
+    assert response.status_code == 422
+    async with db.get_session() as s:
+        assert not (await s.scalars(select(Alert))).all()

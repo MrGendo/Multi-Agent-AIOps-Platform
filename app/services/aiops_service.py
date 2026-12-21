@@ -50,7 +50,8 @@ def _make_event(
 
 
 async def stream_diagnose(
-    query: str, *, session_id: str = "default", resume_action: bool = False, action_approved: bool = False
+    query: str, *, session_id: str = "default", resume_action: bool = False,
+    action_approved: bool = False, wait_for_slot: bool = False,
 ) -> AsyncIterator[Dict[str, Any]]:
     """流式诊断, yield 一系列结构化事件.
 
@@ -61,7 +62,8 @@ async def stream_diagnose(
     Yields:
         Dict[str, Any]: SSE 事件字典
     """
-    if _agent_semaphore.locked():
+    # 持久队列已有有界消费者，可以等候额度。交互请求仍然快速反馈。
+    if not wait_for_slot and _agent_semaphore.locked():
         logger.warning(f"[aiops] session={session_id} | 并发已满")
         yield _make_event(
             "error",
@@ -148,6 +150,10 @@ async def stream_diagnose(
                                 reason=tr.get("reason", ""),
                             )
                         async for sse_event in _convert_node_event(node_name, node_output):
+                            if sse_event["type"] == "error":
+                                saw_error = True
+                                pending_error = sse_event
+                                continue
                             if sse_event.get("type") == "report":
                                 report_text = (sse_event.get("data") or {}).get("report") or ""
                                 if report_text:
@@ -328,6 +334,9 @@ async def _convert_node_event(
             )
 
     elif node_name == "remediation_planner":
+        if node_output.get("remediation_error"):
+            yield _make_event("error", "planning_failed", "处置规划失败，请人工核查")
+            return
         plan = node_output.get("remediation_plan", "")
         if plan and plan != "无需自愈":
             yield _make_event(

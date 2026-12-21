@@ -15,7 +15,7 @@
   生产: uvicorn app.main:app --workers 4
 """
 
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 from typing import AsyncIterator
 
@@ -34,6 +34,7 @@ from app.db.session import close_db, init_db
 from app.exceptions import AppException
 from app.logging_config import setup_logging
 from app.schemas.common import ApiResponse
+from app.services.alert_worker import workers
 
 
 # ============================================================
@@ -68,17 +69,21 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     await mcp_client_manager.connect(fail_silently=True)
 
     # 4. 持久化 (可选依赖: init 失败自动降级为禁用, 诊断流程不受影响)
-    if not await init_db():
+    db_ready = await init_db()
+    if not db_ready:
         logger.warning("[startup] 持久化不可用, 告警/诊断记录将不落库 (仅 JSONL history)")
 
-    logger.info("应用就绪, 等待请求...")
-    yield
-    # ==================== 关闭 ====================
-    logger.info("应用正在关闭...")
-    await mcp_client_manager.close()
-    milvus_manager.disconnect()
-    await close_db()
-    logger.info("应用已关闭")
+    try:
+        # 退出上下文时先收回消费者，避免它们在数据库和 MCP 关闭后回写。
+        async with workers(webhook._append_history) if db_ready else nullcontext() as wake:
+            app.state.alert_wakeup = wake
+            logger.info("应用就绪, 等待请求...")
+            yield
+    finally:
+        await mcp_client_manager.close()
+        milvus_manager.disconnect()
+        await close_db()
+        logger.info("应用已关闭")
 
 
 # ============================================================

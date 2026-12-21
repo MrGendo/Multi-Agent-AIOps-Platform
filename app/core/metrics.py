@@ -1,8 +1,8 @@
 """Prometheus 遥测指标 (工业级可观测性核心模块).
 
 指标总览 (命名前缀 aiops_):
-  - aiops_diagnostic_duration_seconds  Histogram  单次诊断端到端耗时 (MTTR 观测)
-  - aiops_diagnostic_total             Counter    诊断完成数, label: status(success/failed)
+  - aiops_diagnostic_duration_seconds  Histogram  后台诊断处理时长（不含排队）
+  - aiops_diagnostic_total             Counter    后台诊断完成数，按成功、失败、待审批分类
   - aiops_active_diagnoses             Gauge      当前进行中的诊断数 (并发观测)
   - aiops_token_usage_total            Counter    LLM token 消耗, label: kind(input/output)
   - aiops_tool_calls_total             Counter    工具调用数, label: tool, status(ok/failed/circuit_open)
@@ -38,13 +38,13 @@ from prometheus_client import (
 # ============================================================
 DIAGNOSTIC_DURATION = Histogram(
     "aiops_diagnostic_duration_seconds",
-    "端到端诊断耗时 (秒), MTTR 核心观测指标",
+    "后台诊断处理耗时（秒，不含排队）",
     buckets=(5, 15, 30, 60, 120, 300, 600, 1800, float("inf")),
 )
 
 DIAGNOSTIC_TOTAL = Counter(
     "aiops_diagnostic_total",
-    "诊断完成总数",
+    "后台诊断完成总数",
     ["status"],
 )
 
@@ -94,6 +94,17 @@ ALERTS_DEDUPLICATED = Counter(
     "去重窗口内跳过的重复告警数",
 )
 
+ALERT_ADMISSIONS = Counter(
+    "aiops_alert_admissions_total", "Alertmanager 逐条接入决策", ["reason"]
+)
+ALERT_QUEUE_WAIT = Histogram(
+    "aiops_alert_queue_wait_seconds", "从建单到取得诊断额度的等待秒数",
+    buckets=(0.01, 0.05, 0.1, 0.5, 1, 2, 5, 15, 30, 60, 300, 900, 1800),
+)
+ALERT_WRITE_FAILURES = Counter(
+    "aiops_alert_write_failures_total", "告警处理存储异常", ["target"]
+)
+
 LLM_FALLBACK = Counter(
     "aiops_llm_fallback_total",
     "LLM 不可用触发规则引擎降级的次数",
@@ -115,25 +126,42 @@ HTTP_REQUEST_DURATION = Histogram(
 # ============================================================
 # 打点函数 (业务侧入口, 全部吞异常)
 # ============================================================
-def record_diagnostic_start() -> None:
-    """一次诊断开始: 活跃数 +1."""
+def record_admission(reason: str) -> None:
     try:
-        ACTIVE_DIAGNOSES.inc()
+        ALERT_ADMISSIONS.labels(reason=reason).inc()
     except Exception:
         pass
 
 
-def record_diagnostic_end(status: str, duration_sec: float) -> None:
+def record_alert_write_failure(target: str) -> None:
+    try:
+        ALERT_WRITE_FAILURES.labels(target=target).inc()
+    except Exception:
+        pass
+
+
+def record_diagnostic_start(queue_seconds: float | None = None) -> None:
+    """一次诊断开始: 活跃数 +1."""
+    try:
+        ACTIVE_DIAGNOSES.inc()
+        if queue_seconds is not None:
+            ALERT_QUEUE_WAIT.observe(max(0.0, queue_seconds))
+    except Exception:
+        pass
+
+
+def record_diagnostic_end(status: str, duration_sec: float, *, started: bool = True) -> None:
     """一次诊断结束: 活跃数 -1, 计数 + 耗时观测.
 
     Args:
-        status: "success" | "failed"
+        status: "success" | "failed" | "waiting_hitl"
         duration_sec: 端到端秒数
     """
     try:
-        ACTIVE_DIAGNOSES.dec()
+        if started:
+            ACTIVE_DIAGNOSES.dec()
         DIAGNOSTIC_TOTAL.labels(status=status).inc()
-        if duration_sec >= 0:
+        if started and duration_sec >= 0:
             DIAGNOSTIC_DURATION.observe(duration_sec)
     except Exception:
         pass

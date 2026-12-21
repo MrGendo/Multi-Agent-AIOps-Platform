@@ -21,6 +21,9 @@ from typing import Any, Optional
 
 from loguru import logger
 from sqlalchemy import select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import session as db_session
 from app.db.models import (
@@ -50,6 +53,23 @@ def _preview(value: Any, limit: int = RESULT_PREVIEW_MAX_CHARS) -> str:
         except Exception:
             value = str(value)
     return value[:limit] + ("..." if len(value) > limit else "")
+
+
+async def upsert_alert(
+    sess: AsyncSession, fingerprint: str, *, count: int = 1,
+    source: str = "alertmanager", **fields: Any,
+) -> int:
+    """首条语句就取得写锁，让计数和同事务内的窗口判断共享串行顺序。"""
+    insert = sqlite_insert if sess.get_bind().dialect.name == "sqlite" else pg_insert
+    values = {k: v for k, v in fields.items() if v}
+    stmt = insert(Alert).values(
+        fingerprint=fingerprint, source=source, occurrence_count=count, **values
+    ).on_conflict_do_update(
+        index_elements=[Alert.fingerprint],
+        set_={**values, "occurrence_count": Alert.occurrence_count + count,
+              "last_seen_at": _utcnow()},
+    )
+    return (await sess.execute(stmt.returning(Alert.id))).scalar_one()
 
 
 class PersistenceService:
@@ -88,38 +108,11 @@ class PersistenceService:
             if not await self._ensure_init():
                 return None
             async with db_session.get_session() as sess:
-                stmt = select(Alert).where(Alert.fingerprint == fingerprint)
-                existing = (await sess.execute(stmt)).scalar_one_or_none()
-                now = _utcnow()
-                if existing is not None:
-                    existing.last_seen_at = now
-                    existing.occurrence_count = (existing.occurrence_count or 0) + 1
-                    if alertname:
-                        existing.alertname = alertname
-                    if severity:
-                        existing.severity = severity
-                    if instance:
-                        existing.instance = instance
-                    if payload:
-                        existing.payload = payload
-                    alert_id = existing.id
-                else:
-                    row = Alert(
-                        fingerprint=fingerprint,
-                        alertname=alertname,
-                        severity=severity,
-                        instance=instance,
-                        payload=payload or {},
-                        source=source,
-                        first_seen_at=now,
-                        last_seen_at=now,
-                        occurrence_count=1,
+                async with sess.begin():
+                    return await upsert_alert(
+                        sess, fingerprint, alertname=alertname, severity=severity,
+                        instance=instance, payload=payload, source=source,
                     )
-                    sess.add(row)
-                    await sess.flush()
-                    alert_id = row.id
-                await sess.commit()
-                return alert_id
         except Exception as exc:
             logger.warning(f"[db] record_alert 失败 (忽略): {type(exc).__name__}: {exc}")
             return None

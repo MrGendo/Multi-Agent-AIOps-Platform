@@ -1,47 +1,21 @@
-"""webhook 持久化接线测试: 去重窗口 + diagnostic_runs 生命周期 + 禁用时降级.
-
-离线: persistence 用 tmp sqlite; aiops_service.stream_diagnose 全程 mock.
-"""
-
-from __future__ import annotations
+"""验证告警登记、消费提交和持久化不可用时的降级行为。"""
 
 import asyncio
-from typing import Any, AsyncIterator, Dict, List
 
+import httpx
 import pytest
-from fastapi.testclient import TestClient
+from fastapi import FastAPI
 from sqlalchemy import select
 
-import app.api.v1.webhook as webhook_mod
-import app.db.session as db_session
-from app.db.models import DiagnosticRun, RunStatus
-from app.db.persistence import persistence
+import app.api.v1.webhook as webhook
+import app.db.session as db
+from app.db.models import Alert, DiagnosticRun, RunStatus
+from app.services import aiops_service, alert_worker
+
+URL = "/api/v1/webhook/alertmanager"
 
 
-@pytest.fixture(autouse=True)
-def _fresh_db(tmp_path):
-    url = f"sqlite+aiosqlite:///{tmp_path}/webhook.db"
-    db_session.reset_for_tests(url)
-    yield
-    db_session.reset_for_tests()
-    import os
-
-    os.environ.pop("DATABASE_URL", None)
-
-
-@pytest.fixture()
-def fake_stream(monkeypatch):
-    """mock aiops_service.stream_diagnose: 立即产出一个 report 事件."""
-
-    async def _fake(query: str, session_id: str = "") -> AsyncIterator[Dict[str, Any]]:
-        yield {"type": "skill_selected", "data": {"skill": "redis"}}
-        yield {"type": "report", "data": {"report": "# 诊断报告"}}
-
-    monkeypatch.setattr(webhook_mod.aiops_service, "stream_diagnose", _fake)
-    return _fake
-
-
-def _payload(fingerprint: str = "fp-a") -> Dict[str, Any]:
+def _payload(fingerprint: str = "fp-a") -> dict:
     return {
         "version": "4",
         "status": "firing",
@@ -61,95 +35,102 @@ def _payload(fingerprint: str = "fp-a") -> Dict[str, Any]:
     }
 
 
-# 不用 with (跳过 lifespan: 避免离线环境校验 API key / 连 Milvus).
-# BackgroundTasks 在 TestClient 里响应返回前同步执行.
-@pytest.fixture()
-def client(fake_stream):
-    from app.main import app
+@pytest.fixture
+async def app_client(monkeypatch, tmp_path):
+    monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path}/webhook.db")
+    db.reset_for_tests()
+    monkeypatch.setattr(webhook, "HISTORY_FILE", tmp_path / "history.jsonl")
 
-    return TestClient(app)
+    async def stream(query, **kwargs):
+        yield {"type": "skill_selected", "data": {"skill": "redis"}}
+        yield {"type": "report", "data": {"report": "# 诊断报告"}}
+        yield {"type": "complete"}
 
-
-def _runs() -> List[DiagnosticRun]:
-    async def _q():
-        async with db_session.get_session() as sess:
-            return list((await sess.execute(select(DiagnosticRun))).scalars().all())
-
-    return asyncio.run(_q())
-
-
-def _alerts():
-    from app.db.models import Alert
-
-    async def _q():
-        async with db_session.get_session() as sess:
-            return list((await sess.execute(select(Alert))).scalars().all())
-
-    return asyncio.run(_q())
+    monkeypatch.setattr(aiops_service, "stream_diagnose", stream)
+    app = FastAPI()
+    app.include_router(webhook.router, prefix="/api/v1")
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            yield app, client
+    finally:
+        await db.close_db()
 
 
-# ============================================================
-# 集成: webhook → 告警落库 + 诊断 run 生命周期
-# ============================================================
-def test_webhook_persists_alert_and_run(client):
-    resp = client.post("/api/v1/webhook/alertmanager", json=_payload())
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body["status"] == "accepted"
-    assert len(body["triggered"]) == 1
-
-    alerts = _alerts()
-    assert len(alerts) == 1
-    assert alerts[0].fingerprint == "fp-a"
-    assert alerts[0].alertname == "HighCPUUsage"
-    assert alerts[0].occurrence_count == 1
-
-    runs = _runs()
-    assert len(runs) == 1
-    assert runs[0].status == RunStatus.SUCCESS
-    assert runs[0].alert_id == alerts[0].id
-    assert runs[0].report == "# 诊断报告"
-    assert runs[0].duration_ms >= 0
+async def test_webhook_persists_alert_and_run(app_client):
+    app, client = app_client
+    assert await db.init_db()
+    loop = asyncio.get_running_loop()
+    done = asyncio.Event()
+    async with alert_worker.workers(lambda row: loop.call_soon_threadsafe(done.set)) as wake:
+        app.state.alert_wakeup = wake
+        resp = await client.post(URL, json=_payload())
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "accepted"
+        assert len(resp.json()["triggered"]) == 1
+        await asyncio.wait_for(done.wait(), 5)
+    async with db.get_session() as s:
+        alert = (await s.scalars(select(Alert))).one()
+        run = (await s.scalars(select(DiagnosticRun))).one()
+        assert alert.fingerprint == "fp-a" and alert.occurrence_count == 1
+        assert run.alert_id == alert.id and run.status == RunStatus.SUCCESS
+        assert run.report == "# 诊断报告" and run.duration_ms >= 0
 
 
-def test_webhook_dedup_within_window(client):
-    # 第一次: 触发诊断
-    r1 = client.post("/api/v1/webhook/alertmanager", json=_payload("fp-dup"))
-    assert len(r1.json()["triggered"]) == 1
-    assert len(_runs()) == 1
-
-    # 第二次同 fingerprint: 窗口内 → 去重跳过
-    r2 = client.post("/api/v1/webhook/alertmanager", json=_payload("fp-dup"))
-    body = r2.json()
-    assert body["triggered"] == []
-    assert any("dedup" in s for s in body["skipped"])
-
-    # run 不新增; alert upsert 计数 +1
-    assert len(_runs()) == 1
-    alerts = _alerts()
-    assert alerts[0].occurrence_count == 2
+async def test_webhook_dedup_within_window(app_client):
+    _, client = app_client
+    assert await db.init_db()
+    first = await client.post(URL, json=_payload())
+    second = await client.post(URL, json=_payload())
+    assert len(first.json()["triggered"]) == 1
+    assert not second.json()["triggered"]
+    assert "dedup" in second.json()["skipped"][0]
+    async with db.get_session() as s:
+        assert (await s.scalars(select(Alert))).one().occurrence_count == 2
+        assert (await s.scalars(select(DiagnosticRun))).one().status == RunStatus.QUEUED
 
 
-def test_webhook_disabled_persistence_still_accepts(monkeypatch, tmp_path):
-    # 持久化整体禁用 → record/recently 全 no-op, 告警照常触发诊断
-    async def _fake(query: str, session_id: str = ""):
-        yield {"type": "report", "data": {"report": "r"}}
-
-    monkeypatch.setattr(webhook_mod.aiops_service, "stream_diagnose", _fake)
-
-    # 文件挡路: 路径中一段是普通文件 → mkdir 必败 → init 禁用
+async def test_webhook_disabled_persistence_still_accepts(app_client, tmp_path):
+    _, client = app_client
     blocker = tmp_path / "blocker"
-    blocker.write_text("i am a file")
-    db_session.reset_for_tests(f"sqlite+aiosqlite:///{blocker}/sub/x.db")
-    assert asyncio.run(db_session.init_db()) is False
+    blocker.write_text("不可写")
+    db.reset_for_tests(f"sqlite+aiosqlite:///{blocker}/sub/x.db")
+    assert not await db.init_db()
+    response = await client.post(URL, json=_payload())
+    assert response.status_code == 200
+    body = response.json()
+    assert len(body["triggered"]) == 1 and not body["skipped"]
+    assert body["decisions"][0]["reason"] == "degraded"
+    assert webhook.HISTORY_FILE.exists()
+    assert not db.persistence_enabled
 
-    from app.main import app
 
-    c = TestClient(app)
-    resp = c.post("/api/v1/webhook/alertmanager", json=_payload("fp-off"))
-    assert resp.status_code == 200
-    body = resp.json()
-    assert len(body["triggered"]) == 1  # 诊断照常触发 (降级不阻塞)
-    assert not any("dedup" in s for s in body["skipped"])  # 去重查询也 no-op
-    # 全程禁用态未被意外翻转, 所有 no-op 调用未崩溃
-    assert db_session.persistence_enabled is False
+async def test_application_starts_and_stops_workers(app_client, monkeypatch):
+    """通过实际应用生命周期验证唤醒与关闭，不依赖真实外部服务。"""
+    from unittest.mock import AsyncMock
+
+    from app import main
+
+    done = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(type(main.settings), "validate_runtime", lambda self: None)
+    monkeypatch.setattr(main.milvus_manager, "connect", lambda: None)
+    monkeypatch.setattr(main.milvus_manager, "disconnect", lambda: None)
+    monkeypatch.setattr(main.mcp_client_manager, "connect", AsyncMock())
+    monkeypatch.setattr(main.mcp_client_manager, "close", AsyncMock())
+    monkeypatch.setattr(webhook, "_append_history", lambda row: loop.call_soon_threadsafe(done.set))
+    async with (
+        main.lifespan(main.app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=main.app), base_url="http://test"
+        ) as client,
+    ):
+        response = await client.post(URL, json=_payload())
+        run_id = response.json()["decisions"][0]["run_id"]
+        await asyncio.wait_for(done.wait(), 5)
+        detail = (await client.get(f"/api/v1/runs/{run_id}")).json()["data"]
+        assert detail["run"]["status"] == "SUCCESS"
+        assert detail["experts"] == ["redis"]
+        assert detail["delivery_count"] == 1
+    assert not db.persistence_enabled

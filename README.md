@@ -1,8 +1,6 @@
 # AIOps × SecOps Platform
 
-**企业智能运维与安全运营双域多智能体平台** —— 统一事件入口按域分类（运维故障 vs 安全告警），运维域走「真伪预检 → 多专家并行会诊 → 融合报告 → 人工审批自愈」，安全域走「初筛 → IOC 取证 → 四态研判 → 证据审计 → 分级响应」，两个域共享 Agent Runtime / RAG / MCP 工具层 / SSE 可视化。
-
-本项目基于 `FastAPI`、`LangGraph`、`Milvus`、`FastMCP` 和大模型（GLM / DeepSeek / DashScope）构建。运维域彻底摒弃传统单体大模型的线性诊断思维，采用高度分形化的 **Orchestrator-Experts-Merger (统筹-多专家-汇编)** 拓扑架构，具备历史经验召回、沙箱动态编程探测、防幻觉校验与跨技术域并行排障能力；安全域为 **SecOps 六阶段研判流水**（Triage → Scout → Analyst（决策） → Investigator（执行） → Critic → Reporter，决策/执行分离），支持 Wazuh/Suricata/Falco/长亭雷池/CEF 五类格式原生告警接入、调查子代理真实工具取证、三层记忆架构、对话式告警关联研判（多告警攻击链聚合报告）、MITRE ATT&CK 知识库检索、Prompt 注入防御、处置登记闭环与经验沉淀，构筑高阶、安全、可落地的自动化运维与安全运营中枢。研判置信度经人工处置真值校准（ECE/Brier 量化），被证实的攻击经验可反哺为 Sigma 检测规则草稿（人工审批，不自动下发），闭合「检测 → 研判 → 经验 → 再检测」飞轮。
+运维告警进入平台后，系统按指纹合并重复投递，调度网络、数据库、主机等专家并行排查，并保留诊断报告、工具状态和用量。安全域接收设备告警与邮件，提供证据核查、对话分析和处置反馈。两条链路共享 FastAPI、LangGraph、RAG、MCP 与 SSE 工作台。
 
 ![Python](https://img.shields.io/badge/Python-3.11%2B-blue)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.115%2B-green)
@@ -11,7 +9,46 @@
 ![FastMCP](https://img.shields.io/badge/FastMCP-Tools-black)
 ![MITRE](https://img.shields.io/badge/MITRE%20ATT%26CK-697%20techniques-red)
 ![CI](https://github.com/MrGendo/Multi-Agent-AIOps-Platform/actions/workflows/ci.yml/badge.svg)
-![Tests](https://img.shields.io/badge/tests-425%20offline-brightgreen)
+
+## 先跑一次告警风暴回放
+
+在项目根目录使用 Python 3.11 或 3.12。以下回放使用临时 SQLite 库，不需要模型密钥、Docker 或外部监控系统。
+
+```bash
+python -m pip install -r requirements.txt
+python scripts/replay_alert_storm.py --requests 32 --rounds 3
+```
+
+每轮 32 个并发 HTTP 请求携带同一指纹，轮间更换指纹。脚本走实际 FastAPI 路由、事务、消费者和查询接口，用固定诊断事件模拟模型和工具。只有逐轮对账和重启验证都通过，才会输出 `"passed": true` 并以 0 退出。
+
+| 每轮核对项 | 投递 | 记账 | 合并 | 实际消费 | 无关联运行 |
+|---|---:|---:|---:|---:|---:|
+| SQLite 与 PostgreSQL 本地各三轮 | 32 | 32 | 31 | 1 | 0 |
+
+另有两条不同指纹的告警在后台消费者停止时送达。重连数据库后，消费者会取回任务，分别写成 `FAILED` 和 `WAITING_HITL`。脚本中的 P50、P95 只测本机进程内接入耗时，不代表模型推理时间或生产吞吐。
+
+### 根据回执排障
+
+1. 向 `POST /api/v1/webhook/alertmanager` 投递，按 `decisions[].index` 对照原始列表。每条回执包含 `reason`、`run_id` 和 `session_id`。保留原有的 `triggered` 和 `skipped` 字段。
+2. 用 `GET /api/v1/runs/{run_id}` 查状态、专家、排队毫秒数、当轮投递数、已上报的 Token 和工具明细。工具明细只记录名称、状态和耗时。用 `GET /api/v1/alerts/{fingerprint}` 查跨轮累计次数，旧运行没有调度记录时部分字段为空。
+3. 查看 `/metrics`，用 `aiops_alert_admissions_total{reason="active"}` 观察在途合并，用 `aiops_alert_queue_wait_seconds` 区分排队和处理耗时。存储异常按 `aiops_alert_write_failures_total` 的目标分类。指标按进程统计，跨进程核对以数据库为准。
+
+| 回执原因 | 处理方式 |
+|---|---|
+| `created` | 原子登记并建单，进入 `QUEUED` |
+| `batch`、`active`、`window` | 同包、在途、窗口内的重复投递均计数，复用已有运行 |
+| `skipped` | 非 firing，跳过 |
+| `degraded` | 启动时数据库不可用，响应后尽力执行，无法保证跨请求去重或重启恢复 |
+
+`ALERT_DEDUPE_WINDOW_SEC` 默认 900 秒，从建单时刻计算，不因重发延长。排队和运行中的任务始终合并。登记出错返回 503，按指纹分别提交，因此整包重试会再次计入投递数。每个进程的消费者与交互诊断共享 `AGENT_MAX_CONCURRENCY`，默认 2。
+
+任务按状态和版本领取，重启自动接手尚未开始的任务。领取后 1800 秒超时，超过 1860 秒仍在运行的任务按结果未知标记失败，不自动重放可能有副作用的外部操作。`SUCCESS` 仅说明诊断已产出报告。`WAITING_HITL` 表示提案待核查，内存检查点不会跨进程恢复。交互工作台的自愈执行器目前是模拟实现，不会修复真实主机。
+
+### 已有数据库升级
+
+沿用 Alembic 的部署应在启动新版前备份并暂停旧版接入，运行 `python -m alembic upgrade head`。新增表 `alert_dispatches` 与告警查询索引。首次使用空 SQLite 库时应用可自动建表。PostgreSQL 迁移需安装同步驱动，例如 `psycopg2-binary` 并为迁移进程显式使用 `postgresql+psycopg2` 连接串，应用运行时使用 `postgresql+asyncpg`。回退先停接入、核对未完成任务，优先保留调度数据回退应用，删除调度表会丢失任务明细。
+
+要用 PostgreSQL 重放，给 `ALERT_REPLAY_DATABASE_URL` 指定本机专用空库，库名以 `aiops_replay_` 开头，驱动为 `postgresql+asyncpg`，在上述命令后增加 `--postgres`。脚本会写入合成数据，不清空已有表。CI 为每次运行提供独立数据库。
 
 ---
 
@@ -55,16 +92,16 @@ Orchestrator 判定故障跨越网络/数据库两个域，通过 LangGraph `Sen
 
 ## 核心功能全景
 
-本项目实现了对传统运维自动化工具的降维打击，具备以下高阶特性：
+以下模块共同完成从接收告警到生成诊断报告的过程。
 
 1. **精准分发与防重复的多专家并行会诊**
    针对复杂的跨域故障，系统能**并发**拉起网络、数据库、主机等多个专门领域的独立专家（Agent）分别诊断。为防止资源浪费与操作重叠，系统在路由侧实现了极严苛的“防过度扇出”机制（绝大多数单点故障只唤醒 1 个最核心专家）。
 2. **“经验大脑”双路检索机制 (Dual-RAG)**
    告警发生的第一时间，系统不会盲目排查，而是从 Milvus 向量数据库并行唤醒两路记忆：一是标准的运维手册/SOP（静态知识），二是该系统过往真实排障留下的成功案例报告（动态实战经验），从而实现“越用越聪明”。
 3. **动态沙箱编程 (Dynamic Code Sandbox)**
-   突破了固化 API 的死板限制。如果内置工具无法采集所需指标（如需要构造特定网络包），大模型会当场编写一段专属的 Python 脚本，并置入完全隔离的安全子进程 (Subprocess) 中执行，大幅度拓展了诊断边界。
-4. **零信任机密注入 (SecretVault)**
-   在动态编程诊断时，大模型的上下文中绝不出现真实密码（如 MySQL/Redis 凭据）。大模型仅被允许使用特定占位符（如 `os.environ.get("SECRET_MYSQL_PASS")`），底层框架在子进程拉起的一瞬间将真实密码作为环境变量注入，实现金融级的全链路防泄露。
+   工具不足时可在受限子进程中运行 Python 探测脚本。资源上限和规则检查的效果依赖宿主平台，部署时应另外配置文件、网络与凭据隔离。
+4. **运行时凭据注入 (SecretVault)**
+   通过子进程环境变量提供诊断凭据，减少直接在提示中传递密码的需要。只应提供诊断必需的最小权限凭据。
 5. **底层防幻觉微观校验 (Critic)**
    每个专家执行完一次探测后，其原始输出（终端报错日志、命令结果）都会由专门的审计节点（Critic）进行无情审查。只要存在捏造数据、未调用工具或脚本执行抛出异常（如 SyntaxError），系统会当即驳回让大模型重写，斩断“幻觉链条”。
 6. **防死循环重规划 (Replanner)**
@@ -72,7 +109,7 @@ Orchestrator 判定故障跨越网络/数据库两个域，通过 LangGraph `Sen
 7. **全链路 SSE 实时可视化反馈**
    前端通过 Server-Sent Events (SSE) 实时渲染系统的工作进度：从并行专家调度、每一小步的思考规划、工具调用、沙箱状态到最终报告聚合，全部以结构化的打字机流式输出，掌控感极强。执行链路同步绘制成**Agent 执行流程 DAG**（开始 → Orchestrator → 垂直扇出各专家节点 → 各自独立泳道（专属 Planner → 步骤 → 工具子列）→ 统一报告节点），工具芯片可点击展开查看每一步的真实输入/输出。
 8. **自愈决策与人机共驾 (HITL)**
-   完成全域诊断并输出根因后，系统会拟定具体的自愈变更步骤（如自动杀进程、扩容），在正式执行前引入 Human-In-The-Loop（人机回路）触发审批停顿，确认后通过 Action Executor 收尾。
+   系统提出处置建议，LangGraph 在执行节点前暂停，供操作员确认或拒绝。当前执行节点仅演示审批流程。
 9. **领域技能库 + Playbook 浏览**
    内置主机/网络/容器/半导体/数据库/K8s 六个领域专家技能与强制兜底专家，技能卡点击即可展开完整 Playbook（Markdown 渲染）。路由采用 LLM 菜单选择而非全技能分发，长尾故障交给知识库检索 + 兜底专家。
 
@@ -167,7 +204,7 @@ flowchart TD
         RP --> M[Merger 汇编·Debate 裁决]
         E2 --> M
         M --> RM[Remediation Planner 自愈规划]
-        RM -->|"HITL 人工审批"| AE[Action Executor 执行]
+        RM -->|"HITL 人工审批"| AE[Action Executor 模拟执行]
     end
 
     subgraph "SecOps 安全域: 六阶段研判流水 (决策/执行分离)"
@@ -270,16 +307,13 @@ flowchart TD
 
 - **多专家并行协作 (Orchestrator-Experts)**：从单体模型演进为集群调度，支持多维故障（如 CPU与网络同时异常）的并行诊断，大幅缩短时延。
 - **领域技能库 (Skill Registry)**：7 个领域专家技能（主机/网络/容器/半导体/数据库/K8s + 强制兜底），LLM 菜单式路由精准选派；技能卡可在前端展开完整 Playbook。
-- **动态工具沙箱编程**：突破静态 API 限制，支持 LLM 在本地安全的沙箱内实时编写、执行 Python 脚本来完成深度探测。
-- **Critic 微观幻觉防御**：自带代码执行审计与数据捏造检测机制，保障排障推理链路的绝对真实。
-- **零信任机密注入**：引入 `SecretVault`，大模型编写排障脚本时全程通过环境变量占位符获取机密，密码永不进入 LLM 上下文。
+- **探测与复核**。受限子进程运行探针，Critic 复核执行结果并可要求重试。
 - **长期记忆与经验内化**：内置异步 `Consolidation Worker`，诊断完毕后自动提炼底层根因并反哺 Milvus 经验库，实现经验沉淀。
 - **Plan-Execute-Replan 流程**：基于局部专家的内部严密闭环，支持基于真实回传证据的动态计划调整。
 - **RAG 知识库融合**：使用 DashScope Embedding + Milvus，支持 OnCall SOP、开源 Prometheus 告警语料以及动态历史经验检索。
 - **实时 MCP 工具服务**：接入系统信息、网络诊断、Windows 日志、Docker、半导体 SECS/GEM 仿真探针等工具服务。
 - **真实 Token 监控与 SSE 流式反馈**：前端实时通过打字机效果呈现系统并行调度、专家思考、沙箱执行等极具科技感的中间态。
-- **告警去重与全链路持久化**：Alertmanager webhook 按 fingerprint 去重（15 分钟窗口防告警风暴重复烧 token），告警、诊断 run、工具调用明细、HITL 审计全量落库（SQLite 开发 / PostgreSQL 生产），持久化故障自动降级绝不阻塞诊断。
-- **工程化质量门禁**：425 个离线测试（单元/集成/协议/E2E 四层，无需 LLM 与外部服务；含 SecOps 研判性能基线），GitHub Actions CI（py3.11/3.12 矩阵 + ruff + Alembic 迁移往返验证），schema 漂移检测防「只改模型忘写迁移」。
+- **告警调度与持续验证**。SQLite 和 PostgreSQL 共用投递、调度和运行契约。CI 在 Python 3.11 与 3.12 上检查迁移、重复投递、恢复、运行状态和诊断性能。
 
 ---
 
@@ -305,8 +339,8 @@ flowchart TD
 ### 1. 克隆项目与基础环境
 
 ```powershell
-git clone <your-repo-url>
-cd multi_agent_github
+git clone https://github.com/MrGendo/Multi-Agent-AIOps-Platform.git
+cd Multi-Agent-AIOps-Platform
 
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
@@ -372,7 +406,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\run.ps1
 ## 项目结构
 
 ```text
-multi_agent_github/
+Multi-Agent-AIOps-Platform/
 ├── app/                    # FastAPI / Agent / RAG / Skill 核心代码
 │   ├── agents/             #   AIOps 运维域 (Orchestrator-Experts-Merger)
 │   └── security/           #   SecOps 安全域 (Triage-Scout-Analyst-Critic-Reporter
@@ -392,7 +426,7 @@ multi_agent_github/
 
 ## 性能评估数据
 
-本项目针对运维诊断中重资产 Token 消耗的问题做了专项的底层重构，实测的基准数据如下：
+以下为项目早期记录，输入和运行环境与告警回放不同。本轮 CI 的性能脚本仅检查模拟模型下的单条框架诊断路径。
 
 | 核心指标 | 评估情况 |
 |---|---:|

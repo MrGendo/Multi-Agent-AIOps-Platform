@@ -75,6 +75,7 @@ class PlanExecuteState(TypedDict, total=False):
     pending_reroute: bool                                  # 临时标记: replanner 本轮决定 reroute, 带回 Planner
     # ===== Remediation & HITL =====
     remediation_plan: str                                  # 提议的自愈修复步骤
+    remediation_error: bool                                 # 规划失败不能生成可审批操作
     remediation_approved: bool                             # 人类是否已授权自愈操作
 
 

@@ -18,7 +18,7 @@ router = APIRouter(tags=["metrics"])
     summary="Prometheus 指标抓取端点",
     description=(
     "Prometheus 文本协议格式. 核心指标: "
-    "aiops_diagnostic_duration_seconds (MTTR), "
+    "aiops_diagnostic_duration_seconds（后台处理耗时）、aiops_alert_queue_wait_seconds（排队耗时）、"
     "aiops_token_usage_total (成本), "
     "aiops_tool_calls_total (工具失败率/熔断), "
     "aiops_hitl_pending (审批队列)."
