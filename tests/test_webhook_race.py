@@ -11,6 +11,7 @@ from sqlalchemy import select, update
 
 import app.api.v1.webhook as webhook
 import app.db.session as db
+from app.api.v1.runs import alerts_router
 from app.db.models import Alert, DiagnosticRun
 
 
@@ -23,6 +24,7 @@ async def client(monkeypatch, tmp_path):
 
     app = FastAPI()
     app.include_router(webhook.router)
+    app.include_router(alerts_router)
     try:
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://test"
@@ -95,6 +97,25 @@ async def test_window_expiry_allows_re_diagnosis(client, monkeypatch, window, ag
     assert (first["decisions"][0]["session_id"] != second["decisions"][0]["session_id"]) is repeat
     if not repeat:
         assert second["decisions"][0]["reason"] == "window"
+
+
+async def test_lookup_long_fingerprint(client):
+    key = "a" * 256
+    receipt = await send(client, key)
+    detail = (await client.get(f"/alerts/{key}")).json()["data"]
+    assert detail and detail["runs"][0]["run_id"] == receipt["decisions"][0]["run_id"]
+
+
+async def test_out_of_order_delivery_keeps_last_seen(client):
+    await send(client, "same")
+    future = datetime.now(timezone.utc) + timedelta(seconds=60)
+    async with db.get_session() as s, s.begin():
+        await s.execute(update(Alert).values(last_seen_at=future))
+    await send(client, "same")
+    async with db.get_session() as s:
+        alert = (await s.scalars(select(Alert))).one()
+        assert alert.last_seen_at.replace(tzinfo=timezone.utc) == future
+        assert alert.occurrence_count == 2
 
 
 async def test_no_fallback_on_uncertain_commit(client, monkeypatch):

@@ -119,6 +119,11 @@ async def _save_result(
             # 超时回收已生效，丢弃迟到结果，监控也不能再计一次成功。
             result.status = RunStatus.FAILED
             return
+    except asyncio.CancelledError:
+        # 取消可能发生在事务提交中，结果未知时不能上报成功或继续写历史。
+        result.status = RunStatus.FAILED
+        metrics.record_alert_write_failure("result")
+        raise
     except Exception as exc:
         result.status, result.error = RunStatus.FAILED, "persistence_failed"
         metrics.record_alert_write_failure("result")

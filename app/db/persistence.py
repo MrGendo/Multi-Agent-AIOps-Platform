@@ -20,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from loguru import logger
-from sqlalchemy import select, update
+from sqlalchemy import case, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -64,10 +64,16 @@ async def upsert_alert(
     values = {k: v for k, v in fields.items() if v}
     stmt = insert(Alert).values(
         fingerprint=fingerprint, source=source, occurrence_count=count, **values
-    ).on_conflict_do_update(
+    )
+    # 写锁的获取顺序可能与请求到达顺序相反，迟到的更新只能累加次数，不能倒拨时间。
+    seen = stmt.excluded.last_seen_at
+    stmt = stmt.on_conflict_do_update(
         index_elements=[Alert.fingerprint],
-        set_={**values, "occurrence_count": Alert.occurrence_count + count,
-              "last_seen_at": _utcnow()},
+        set_={
+            **values,
+            "occurrence_count": Alert.occurrence_count + count,
+            "last_seen_at": case((seen > Alert.last_seen_at, seen), else_=Alert.last_seen_at),
+        },
     )
     return (await sess.execute(stmt.returning(Alert.id))).scalar_one()
 

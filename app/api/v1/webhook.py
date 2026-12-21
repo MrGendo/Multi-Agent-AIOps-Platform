@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import time
 from datetime import datetime, timezone
@@ -20,7 +19,7 @@ from app.core.metrics import (
     record_admission, record_alert_deduplicated, record_alert_received, record_alert_write_failure,
 )
 from app.db import session as db
-from app.db.dispatch import Admission, ClaimedRun, admit_alert
+from app.db.dispatch import Admission, ClaimedRun, admit_alert, normalize_fingerprint
 from app.exceptions import AppException
 from app.security.device_adapters import detect_and_normalize
 from app.services import alert_worker
@@ -258,9 +257,7 @@ async def alertmanager_webhook(
         if len(name) > 255 or len(instance) > 255 or len(severity) > 32:
             raise HTTPException(422, "告警标签超长")
         fp = alert.fingerprint or f"{name}-{instance}-{alert.startsAt}"
-        if len(fp) > 255:
-            fp = "sha256:" + hashlib.sha256(fp.encode()).hexdigest()
-        groups.setdefault(fp, []).append(i)
+        groups.setdefault(normalize_fingerprint(fp), []).append(i)
 
     triggered = []
     for fp, indices in groups.items():

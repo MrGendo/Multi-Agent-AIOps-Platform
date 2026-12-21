@@ -1,6 +1,6 @@
 """诊断 run / 告警查询 API — 持久化层的读取路径.
 
-写入侧在 webhook (record_alert / start_run / finish_run), 这里补齐读取:
+告警接入与诊断结果由调度模块写入，这里负责读取。
   GET /runs           分页列表 (时间倒序, 可按 status 过滤)
   GET /runs/{id}      单条详情 + 工具调用明细 + HITL 审计
   GET /alerts         告警聚合列表 (时间倒序, occurrence_count 保留)
@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 
 from app.db import session as db_session
+from app.db.dispatch import normalize_fingerprint
 from app.db.models import Alert, AlertDispatch, DiagnosticRun, HitlAuditLog, ToolExecution
 from app.schemas.common import ApiResponse
 
@@ -290,9 +291,8 @@ async def get_alert(fingerprint: str) -> ApiResponse[AlertDetailData]:
         return ApiResponse(code="DEGRADED", message="持久化不可用", data=None)  # type: ignore[arg-type]
     try:
         async with db_session.get_session() as sess:
-            a = (
-                await sess.execute(select(Alert).where(Alert.fingerprint == fingerprint))
-            ).scalar_one_or_none()
+            key = normalize_fingerprint(fingerprint)
+            a = await sess.scalar(select(Alert).where(Alert.fingerprint == key))
             if a is None:
                 return ApiResponse(code="NOT_FOUND", message=f"告警 {fingerprint} 不存在", data=None)  # type: ignore[arg-type]
 

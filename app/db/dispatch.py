@@ -1,5 +1,6 @@
 """告警接入和调度必须共享事务，出错时由路由决定是否允许重试。"""
 
+import hashlib
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
@@ -17,6 +18,11 @@ from app.db.models import (
 from app.db.persistence import upsert_alert
 
 RUN_TIMEOUT = 1800
+
+
+def normalize_fingerprint(value: str) -> str:
+    """接入和查询共用同一个键，避免截断长指纹造成误合并。"""
+    return value if len(value) <= 255 else "sha256:" + hashlib.sha256(value.encode()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -42,32 +48,30 @@ async def admit_alert(
         # PostgreSQL 默认读已提交。等上一个写事务提交后再取当前时间、查窗口，
         # 避免把锁等待计入窗口，或在读旧快照后才尝试竞争写锁。
         now = _utcnow()
+        # 旧版运行没有调度行，不能永久挡住重诊。时钟回拨或时间相同时，
+        # 仍需优先合并到在途单，不能靠随机编号判定哪一单更新。
+        active = AlertDispatch.run_id.is_not(None) & DiagnosticRun.status.in_(
+            (RunStatus.QUEUED, RunStatus.RUNNING)
+        )
+        eligible = active
+        if window_sec > 0:
+            eligible = active | (DiagnosticRun.created_at > now - timedelta(seconds=window_sec))
         latest = (
             await sess.execute(
-                select(
-                    DiagnosticRun.id,
-                    DiagnosticRun.session_id,
-                    DiagnosticRun.status,
-                    DiagnosticRun.created_at,
-                    AlertDispatch.run_id,
-                )
+                select(DiagnosticRun.id, DiagnosticRun.session_id, active.label("active"))
                 .outerjoin(AlertDispatch)
-                .where(DiagnosticRun.alert_id == alert_id)
-                .order_by(DiagnosticRun.created_at.desc(), DiagnosticRun.id.desc())
+                .where(DiagnosticRun.alert_id == alert_id, eligible)
+                .order_by(active.desc(), DiagnosticRun.created_at.desc(), DiagnosticRun.id.desc())
                 .limit(1)
             )
         ).first()
         if latest:
-            # 旧版本没有调度行，遗留的 RUNNING 不能永远阻止重诊。
-            active = latest.run_id and latest.status in (RunStatus.QUEUED, RunStatus.RUNNING)
-            created = latest.created_at.replace(tzinfo=timezone.utc)
-            if active or (window_sec > 0 and created > now - timedelta(seconds=window_sec)):
-                await sess.execute(
-                    update(AlertDispatch)
-                    .where(AlertDispatch.run_id == latest.id)
-                    .values(delivery_count=AlertDispatch.delivery_count + count)
-                )
-                return Admission("active" if active else "window", latest.id, latest.session_id)
+            await sess.execute(
+                update(AlertDispatch)
+                .where(AlertDispatch.run_id == latest.id)
+                .values(delivery_count=AlertDispatch.delivery_count + count)
+            )
+            return Admission("active" if latest.active else "window", latest.id, latest.session_id)
 
         run_id = str(uuid4())
         session_id = f"alertmanager-{run_id}"

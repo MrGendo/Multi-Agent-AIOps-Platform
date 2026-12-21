@@ -63,6 +63,11 @@
 - [x] 运行 `ruff check app/ tests/`、全量离线 pytest、Alembic 升降级、`python scripts/verify_semicon_probe.py`、`python scripts/perf_baseline.py check` 和 `git diff --check`。按实际结果填写 README 演示、运行手册和任务日志，校准修改行号，说明模拟自愈与未验证范围。
 - [x] 核对源文件清单，检查无密钥或临时库入库，整理独立分支的审查材料。
 
+## 独立审查回归
+
+- [x] 复现同一时刻零窗口重复建单、提交中断误记成功、乱序写入时间倒退及长指纹查不到的问题。
+- [x] 修复上述边界，重跑双库回放和完整测试，整理复审材料。
+
 ## 发布条件
 
 按授权在独立分支提交，发起独立审查与 GitHub PR。仅当本地验证、审查和 PR 最新提交的全部必需检查通过才合并，复查主分支提交与 CI。

@@ -49,6 +49,19 @@ async def test_two_workers_one_claim():
     assert (await get_run(claim.run_id)).status == RunStatus.RUNNING
 
 
+async def test_same_timestamp_prefers_active_run(monkeypatch):
+    now = dispatch._utcnow()
+    monkeypatch.setattr(dispatch, "_utcnow", lambda: now)
+    # 相同时间下旧单编号更大，单纯按时间和编号排序会遮住新建的在途单。
+    monkeypatch.setattr(dispatch, "uuid4", iter(["200", "100", "101"]).__next__)
+    await enqueue()
+    claim = await dispatch.claim_next()
+    assert await dispatch.finish_dispatch(claim, dispatch.RunResult(status=RunStatus.SUCCESS))
+    second = await enqueue(window=0)
+    third = await enqueue(window=0)
+    assert third.reason == "active" and third.run_id == second.run_id
+
+
 async def test_restart_drains_queue(monkeypatch):
     queued = await enqueue()
     await db.close_db()
@@ -267,6 +280,35 @@ async def test_storage_failure_is_observable(monkeypatch):
     assert sample("alert_write_failures_total", target="result") - failures == 1
     assert sample("active_diagnoses") == active
     assert not await dispatch.claim_next()
+
+
+async def test_cancel_during_commit_does_not_report_success(monkeypatch):
+    saving = asyncio.Event()
+
+    async def stream(*args, **kwargs):
+        yield {"type": "start"}
+        yield {"type": "report", "data": {"report": "报告"}}
+        yield {"type": "complete"}
+
+    async def blocked(*args):
+        saving.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(aiops_service, "stream_diagnose", stream)
+    monkeypatch.setattr(dispatch, "finish_dispatch", blocked)
+    await enqueue()
+    claim = await dispatch.claim_next()
+    active = sample("active_diagnoses")
+    success = sample("diagnostic_total", status="success")
+    history = []
+    task = asyncio.create_task(alert_worker.run_diagnosis(claim, history.append))
+    await asyncio.wait_for(saving.wait(), 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not history and (await get_run(claim.run_id)).status == RunStatus.RUNNING
+    assert sample("active_diagnoses") == active
+    assert sample("diagnostic_total", status="success") == success
 
 
 async def test_late_completion_does_not_report_success(monkeypatch):
