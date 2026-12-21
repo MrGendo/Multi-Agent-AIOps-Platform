@@ -26,9 +26,6 @@ async def remediation_planner_node(state: PlanExecuteState) -> PlanExecuteState:
     harness = get_agent_harness()
     # 使用 planner 模型即可，它负责规划
     model = harness.planner_model()
-    # timeout 120s: 结构化输出慢窗口下 30s 必超时 (2026-09-04 事故, 同 replanner)
-    llm = get_chat_llm(model=model, temperature=0, timeout=120, max_retries=3)
-    
     system_prompt = """你是一个专业的运维自愈安全评审系统。
 基于用户的诊断报告，判断是否需要并可以执行自动化自愈操作（如重启服务、清理磁盘等）。
 如果有，提出简明扼要的 1-2 步修复计划。
@@ -41,6 +38,8 @@ async def remediation_planner_node(state: PlanExecuteState) -> PlanExecuteState:
     ]
     
     try:
+        # 结构化输出曾超过 30 秒，超时与重规划节点保持一致。
+        llm = get_chat_llm(model=model, temperature=0, timeout=120, max_retries=3)
         plan = await ainvoke_structured(
             llm=llm,
             schema_cls=RemediationPlan,
@@ -49,9 +48,9 @@ async def remediation_planner_node(state: PlanExecuteState) -> PlanExecuteState:
         )
     except Exception as e:
         logger.exception(f"[RemediationPlanner] 生成修复方案失败: {e}")
-        return {"remediation_plan": "评估修复方案失败，需人工介入"}
+        return {"remediation_plan": "", "remediation_error": True}
         
-    if plan.has_remediation and plan.plan_text:
+    if plan.has_remediation and plan.plan_text.strip():
         logger.info(f"[RemediationPlanner] 提议自愈方案: {plan.plan_text}")
         return {
             "remediation_plan": plan.plan_text,

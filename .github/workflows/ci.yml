@@ -10,6 +10,18 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: aiops_replay_ci
+          # 仅供一次性 CI 运行器本机回放，端口不向外部网络开放。
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - "127.0.0.1:5432:5432"
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
     strategy:
       fail-fast: false
       matrix:
@@ -42,12 +54,22 @@ jobs:
           DATABASE_URL=sqlite:////tmp/ci_alembic.db python -m alembic upgrade head
           DATABASE_URL=sqlite:////tmp/ci_alembic.db python -m alembic downgrade base
 
-      - name: Offline test suite (all 156, no LLM/Milvus/Redis/network)
+      - name: 告警风暴回放与 PostgreSQL 迁移
+        env:
+          DATABASE_URL: postgresql+psycopg2://postgres@127.0.0.1:5432/aiops_replay_ci
+          ALERT_REPLAY_DATABASE_URL: postgresql+asyncpg://postgres@127.0.0.1:5432/aiops_replay_ci
+        run: |
+          python -m pip install psycopg2-binary
+          python -m alembic upgrade head
+          python scripts/replay_alert_storm.py --requests 32 --rounds 3 --postgres
+          python -m alembic downgrade base
+
+      - name: 离线测试（含临时 SQLite 告警回放）
         env:
           # 显式声明离线意图: 测试套件必须在这些占位 key 下全绿
           DASHSCOPE_API_KEY: sk-your-placeholder
         run: |
-          python -m pytest tests/ -p no:cacheprovider --disable-warnings -q --tb=short
+          python -m pytest tests/ -p no:cacheprovider --disable-warnings -rs --tb=short
 
       - name: Semiconductor probe verification script
         run: |

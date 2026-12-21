@@ -1,16 +1,4 @@
-"""\u544a\u8b66 Webhook \u63a5\u6536\u63a5\u53e3 \u2014 \u5bf9\u63a5 Prometheus Alertmanager \u6807\u51c6\u534f\u8bae.
-
-\u8fd9\u662f AIOps Agent \u4ece "\u6f14\u793a\u6a21\u5f0f" \u5347\u7ea7\u4e3a "\u751f\u4ea7\u6a21\u5f0f" \u7684\u5173\u952e\u63a5\u53e3:
-  - \u624b\u52a8\u6a21\u5f0f: \u4eba\u5728\u524d\u7aef\u8f93\u5165\u544a\u8b66\u6587\u672c \u2192 SSE \u6d41\u51fa\u8bca\u65ad\u62a5\u544a
-  - \u81ea\u52a8\u6a21\u5f0f (\u672c\u6587\u4ef6): Alertmanager POST \u6807\u51c6 JSON \u2192 \u540e\u53f0\u5f02\u6b65\u8df3\u8bca\u65ad \u2192 \u5199\u5165 history
-
-\u4e3a\u4ec0\u4e48\u4e0d\u8d70 SSE?
-  Alertmanager webhook \u8981\u6c42 5s \u5185\u8fd4\u56de 200, \u7136\u540e\u8c03\u7528\u65b9\u4e0d\u518d\u5173\u5fc3\u3002
-  AIOps \u8bca\u65ad\u4e00\u8dd1 30-90s, \u5fc5\u987b\u540e\u53f0\u5f02\u6b65\u8dd1, \u7ed3\u679c\u843d\u76d8\u4f9b\u540e\u7eed\u67e5\u8be2.
-
-\u4e3a\u4ec0\u4e48\u8981\u843d\u76d8 alert_history.jsonl?
-  \u8ba9\u4f60\u80fd\u4e8b\u540e\u770b\u5230 "AIOps \u81ea\u52a8\u8dd1\u4e86\u4ec0\u4e48", \u8bc1\u660e\u5168\u81ea\u52a8\u4e0d\u662f\u5077\u61d2.
-"""
+"""Alertmanager 告警事务登记与安全设备告警接入，共用兼容的 JSONL 历史。"""
 
 from __future__ import annotations
 
@@ -20,20 +8,23 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from uuid import uuid4
 
-from fastapi import APIRouter, BackgroundTasks, Request
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
 from loguru import logger
 from pydantic import BaseModel, Field
 
-import app.services.aiops_service as aiops_service
-
-_notify_bg_tasks: set = set()   # 后台推送任务引用池 (防 GC 回收)
 from app.config import settings
-from app.core.metrics import record_alert_deduplicated, record_alert_received
-from app.db.persistence import persistence
-from app.db.models import RunStatus
+from app.core.metrics import (
+    record_admission, record_alert_deduplicated, record_alert_received, record_alert_write_failure,
+)
+from app.db import session as db
+from app.db.dispatch import Admission, ClaimedRun, admit_alert, normalize_fingerprint
 from app.exceptions import AppException
 from app.security.device_adapters import detect_and_normalize
+from app.services import alert_worker
+
+_notify_bg_tasks: set = set()   # 保留后台推送任务的强引用
 
 router = APIRouter(prefix="/webhook", tags=["webhook"])
 
@@ -126,90 +117,6 @@ def _format_alert_as_query(alert: AlertmanagerAlert) -> str:
         parts.append(f"\u5e94\u6025\u624b\u518c: {runbook}")
     parts.append("\u8bf7\u4f60\u4f5c\u4e3a OnCall \u5de5\u7a0b\u5e08, \u8bca\u65ad\u4e0a\u8ff0\u544a\u8b66\u6839\u56e0\u5e76\u7ed9\u51fa\u5904\u7f6e\u5efa\u8bae.")
     return "\n".join(parts)
-
-
-# ============================================================
-# \u540e\u53f0\u8dd1\u8bca\u65ad
-# ============================================================
-async def _run_diagnosis_background(
-    query: str,
-    session_id: str,
-    alert_meta: Dict[str, Any],
-    alert_id: Optional[int] = None,
-) -> None:
-    """\u540e\u53f0\u8dd1 aiops_service.stream_diagnose, \u6536\u96c6\u5b8c\u6574\u4e8b\u4ef6\u6d41 \u2192 \u843d\u76d8.
-
-    \u6ce8\u610f: \u8fd9\u4e0d\u662f SSE, \u4e5f\u4e0d\u62a5\u9519\u7ed9\u8c03\u7528\u65b9.
-    \u7ed3\u679c\u5168\u90e8\u5199\u8fdb HISTORY_FILE, \u5931\u8d25\u4e5f\u8981\u5199 (\u4f9b\u4e8b\u540e\u8c03\u67e5).
-    \u6301\u4e45\u5316\u53ef\u7528\u65f6\u540c\u6b65\u5199 diagnostic_runs (\u4e0d\u53ef\u7528\u5219\u5168\u90e8 no-op).
-    """
-    started_at = datetime.now(timezone.utc).isoformat()
-    t0 = time.monotonic()
-    events: List[Dict[str, Any]] = []
-    final_report = ""
-    selected_skill = ""
-    error_msg = ""
-
-    run_id = await persistence.start_run(
-        query=query, session_id=session_id, alert_id=alert_id, trace_id=session_id
-    )
-
-    logger.info(
-        f"[webhook] \u540e\u53f0\u542f\u52a8\u8bca\u65ad session={session_id} "
-        f"alert={alert_meta.get('alertname')}"
-    )
-
-    try:
-        async for ev in aiops_service.stream_diagnose(query, session_id=session_id):
-            events.append(ev)
-            ev_type = ev.get("type", "")
-            if ev_type == "skill_selected":
-                selected_skill = ev.get("data", {}).get("skill", "")
-            elif ev_type == "report":
-                final_report = ev.get("data", {}).get("report", "")
-    except asyncio.CancelledError:
-        error_msg = "cancelled"
-        await persistence.finish_run(
-            run_id, RunStatus.FAILED, error=error_msg,
-            duration_ms=int((time.monotonic() - t0) * 1000),
-        )
-        raise
-    except Exception as e:
-        error_msg = f"{type(e).__name__}: {e}"
-        logger.exception(f"[webhook] \u8bca\u65ad\u5f02\u5e38: {e}")
-
-    duration_ms = int((time.monotonic() - t0) * 1000)
-    if error_msg:
-        await persistence.finish_run(
-            run_id, RunStatus.FAILED, error=error_msg[:2000],
-            duration_ms=duration_ms,
-        )
-    else:
-        await persistence.finish_run(
-            run_id, RunStatus.SUCCESS, report=final_report,
-            duration_ms=duration_ms,
-        )
-
-    finished_at = datetime.now(timezone.utc).isoformat()
-
-    record = {
-        "session_id": session_id,
-        "alert": alert_meta,
-        "query": query,
-        "started_at": started_at,
-        "finished_at": finished_at,
-        "selected_skill": selected_skill,
-        "report": final_report,
-        "event_count": len(events),
-        "error": error_msg,
-    }
-    _append_history(record)
-    skill_text = selected_skill or "(\u672a\u9009\u4e2d)"
-    logger.info(
-        f"[webhook] \u8bca\u65ad\u5b8c\u6210 session={session_id} "
-        f"skill={skill_text} "
-        f"events={len(events)} report_len={len(final_report)}"
-    )
 
 
 # ============================================================
@@ -315,91 +222,97 @@ async def _run_triage_background(
 # ============================================================
 @router.post(
     "/alertmanager",
-    summary="Alertmanager \u544a\u8b66\u63a5\u6536 (\u5168\u81ea\u52a8\u6a21\u5f0f)",
+    summary="Alertmanager 告警接入与调度",
     description=(
-        "\u63a5\u6536 Prometheus Alertmanager \u6807\u51c6 webhook payload, "
-        "\u540e\u53f0\u5f02\u6b65\u542f\u52a8 AIOps \u8bca\u65ad\u3002"
-        "\u7acb\u5373\u8fd4\u56de 200 (Alertmanager \u8981\u6c42 5s \u5185\u54cd\u5e94), "
-        "\u8bca\u65ad\u8fc7\u7a0b\u5728\u540e\u53f0\u8dd1, \u7ed3\u679c\u5199\u5165 data/alert_history.jsonl. "
-        "\u53ef\u901a\u8fc7 GET /webhook/history \u67e5\u770b\u540e\u53f0\u8dd1\u8fc7\u7684\u8bca\u65ad."
+        "按指纹登记后返回逐条 decisions 回执，用 run_id 查询运行详情。"
+        "启动时持久化不可用则标记 degraded，仅尽力执行。登记异常返回 503。"
     ),
 )
 async def alertmanager_webhook(
     payload: AlertmanagerPayload,
+    request: Request,
     background: BackgroundTasks,
 ):
-    triggered: List[str] = []
-    skipped: List[str] = []
-    seen_fingerprints: set = set()  # 同 payload 内去重 (Alertmanager 分组重发)
-    for idx, alert in enumerate(payload.alerts):
+    # 全包先校验再写入。按指纹分组减少写事务，回执仍与输入一一对应。
+    groups: dict[str, list[int]] = {}
+    decisions = [
+        {"index": i, "reason": "skipped", "run_id": None, "session_id": None}
+        for i in range(len(payload.alerts))
+    ]
+    for i, alert in enumerate(payload.alerts):
         if alert.status != "firing":
-            skipped.append(alert.labels.get("alertname", f"unknown_{idx}"))
+            record_admission("skipped")
             continue
-
-        alertname = alert.labels.get("alertname", f"alert_{idx}")
+        name = alert.labels.get("alertname", f"alert_{i}")
         instance = alert.labels.get("instance", "unknown")
-        # session_id \u5e26\u4e0a fingerprint \u4fbf\u4e8e\u53bb\u91cd
-        fingerprint = alert.fingerprint or f"{alertname}-{instance}-{alert.startsAt}"
-        session_id = f"alertmanager-{alertname}-{fingerprint[:12]}"
+        severity = alert.labels.get("severity", "")
+        # PostgreSQL 文本不接受空字符。预先检查要写入的字段，防止半包提交。
+        text_fields = (
+            name, instance, severity, alert.fingerprint, alert.startsAt,
+            alert.labels.get("service", ""), alert.annotations.get("summary", ""),
+            alert.annotations.get("description", ""), alert.annotations.get("runbook_url", ""),
+        )
+        if any(not isinstance(v, str) or "\x00" in v for v in text_fields):
+            raise HTTPException(422, "告警字段必须为不含空字符的文本")
+        if len(name) > 255 or len(instance) > 255 or len(severity) > 32:
+            raise HTTPException(422, "告警标签超长")
+        fp = alert.fingerprint or f"{name}-{instance}-{alert.startsAt}"
+        groups.setdefault(normalize_fingerprint(fp), []).append(i)
 
-        # 同 payload 内重复 fingerprint (常见于 Alertmanager 分组重发):
-        # 第一条会同步建 RUNNING run 行, 第二条查询时已被窗口拦截;
-        # 这里再兜一层, 防止任何时序下同批重复触发
-        if fingerprint in seen_fingerprints:
-            record_alert_deduplicated()
-            skipped.append(f"{alertname} (dedup)")
-            continue
-        seen_fingerprints.add(fingerprint)
-
-        query = _format_alert_as_query(alert)
-        alert_meta = {
-            "alertname": alertname,
-            "severity": alert.labels.get("severity", ""),
-            "instance": instance,
+    triggered = []
+    for fp, indices in groups.items():
+        first = indices[0]
+        alert = payload.alerts[first]
+        name = alert.labels.get("alertname", f"alert_{first}")
+        meta = {
+            "alertname": name, "severity": alert.labels.get("severity", ""),
+            "instance": alert.labels.get("instance", "unknown"),
             "summary": alert.annotations.get("summary", ""),
-            "fingerprint": fingerprint,
-            "startsAt": alert.startsAt,
+            "fingerprint": fp, "startsAt": alert.startsAt,
         }
+        query = _format_alert_as_query(alert)
+        if db.persistence_enabled:
+            try:
+                admission = await admit_alert(
+                    fingerprint=fp, meta=meta, query=query, count=len(indices),
+                    window_sec=settings.alert_dedupe_window_sec,
+                )
+            except Exception as exc:
+                # 提交结果可能未知，此时走降级路径会绕过已有的调度记录。
+                record_alert_write_failure("admission")
+                logger.warning(f"告警登记失败，等待上游重试：{type(exc).__name__}")
+                raise HTTPException(503, "告警登记失败，请重试") from None
+        else:
+            admission = Admission("degraded", None, f"alertmanager-{uuid4()}")
 
-        record_alert_received(alertname)
+        if admission.reason in ("created", "degraded"):
+            triggered.append(admission.session_id)
+            if admission.run_id:
+                wake = getattr(request.app.state, "alert_wakeup", None)
+                if wake:
+                    wake.set()
+            else:
+                background.add_task(
+                    alert_worker.run_diagnosis,
+                    ClaimedRun(None, admission.session_id, query, meta), _append_history,
+                )
+        for i in indices:
+            reason = admission.reason if i == first else "batch"
+            decisions[i].update(reason=reason, run_id=admission.run_id, session_id=admission.session_id)
+            record_admission(reason)
+            record_alert_received(name)
+            if reason in ("batch", "window", "active"):
+                record_alert_deduplicated()
 
-        # 持久化告警 (upsert; 持久化禁用时 no-op)
-        alert_id = await persistence.record_alert(
-            fingerprint=fingerprint,
-            alertname=alertname,
-            severity=alert.labels.get("severity", ""),
-            instance=instance,
-            payload=alert_meta,
-            source="alertmanager",
-        )
-
-        # 去重窗口: 同 fingerprint 窗口内已诊断过 → 跳过, 防重复烧 LLM token
-        last_diagnosed = await persistence.recently_diagnosed(
-            fingerprint, settings.alert_dedupe_window_sec
-        )
-        if last_diagnosed is not None:
-            record_alert_deduplicated()
-            skipped.append(f"{alertname} (dedup)")
-            logger.info(
-                f"[webhook] \u544a\u8b66\u53bb\u91cd\u8df3\u8fc7 {alertname} fp={fingerprint[:12]} "
-                f"(\u7a97\u53e3 {settings.alert_dedupe_window_sec}s \u5185\u5df2\u8bca\u65ad)"
-            )
+    skipped = []
+    for item, alert in zip(decisions, payload.alerts):
+        if item["reason"] in ("created", "degraded"):
             continue
-
-        background.add_task(
-            _run_diagnosis_background, query, session_id, alert_meta, alert_id
-        )
-        triggered.append(session_id)
-
-    logger.info(
-        f"[webhook] \u6536\u5230 {len(payload.alerts)} \u6761 alert, "
-        f"\u89e6\u53d1 {len(triggered)} \u6761\u8bca\u65ad, \u8df3\u8fc7 {len(skipped)} \u6761(non-firing)"
-    )
+        name = alert.labels.get("alertname", f"unknown_{item['index']}")
+        skipped.append(name if item["reason"] == "skipped" else f"{name} (dedup)")
     return {
-        "status": "accepted",
-        "received": len(payload.alerts),
-        "triggered": triggered,
-        "skipped": skipped,
+        "status": "accepted", "received": len(payload.alerts), "triggered": triggered,
+        "skipped": skipped, "decisions": decisions,
     }
 
 

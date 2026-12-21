@@ -1,4 +1,4 @@
-"""ORM 模型 — 四张核心表 (蓝图要求).
+"""告警、运行、调度及审计模型。
 
   alerts            告警表 (fingerprint 去重 + occurrence 累计)
   diagnostic_runs   诊断运行表 (状态机 + token 用量 + 乐观锁 version)
@@ -16,6 +16,7 @@ from sqlalchemy import (
     Boolean,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -37,6 +38,7 @@ def _utcnow() -> datetime:
 class RunStatus:
     """diagnostic_runs.status 取值."""
 
+    QUEUED = "QUEUED"
     RUNNING = "RUNNING"
     SUCCESS = "SUCCESS"
     FAILED = "FAILED"
@@ -48,6 +50,7 @@ class ToolExecStatus:
 
     OK = "ok"
     FAILED = "failed"
+    CIRCUIT_OPEN = "circuit_open"
 
 
 class Alert(Base):
@@ -77,6 +80,7 @@ class DiagnosticRun(Base):
     """诊断运行表 — 一次 stream_diagnose 的完整生命周期."""
 
     __tablename__ = "diagnostic_runs"
+    __table_args__ = (Index("ix_runs_alert_created", "alert_id", "created_at"),)
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)  # UUID str
     session_id: Mapped[str] = mapped_column(String(255), default="default", nullable=False, index=True)
@@ -111,6 +115,20 @@ class DiagnosticRun(Base):
 
     def __repr__(self) -> str:  # pragma: no cover
         return f"<DiagnosticRun {self.id} {self.status}>"
+
+
+class AlertDispatch(Base):
+    """只为新接入的后台诊断建单，重启时不接管旧任务或交互会话。"""
+
+    __tablename__ = "alert_dispatches"
+
+    run_id: Mapped[str] = mapped_column(
+        ForeignKey("diagnostic_runs.id", ondelete="CASCADE"), primary_key=True
+    )
+    alert_meta: Mapped[dict] = mapped_column(JSON)
+    delivery_count: Mapped[int] = mapped_column(Integer)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    experts: Mapped[list[str]] = mapped_column(JSON, default=list)
 
 
 class ToolExecution(Base):

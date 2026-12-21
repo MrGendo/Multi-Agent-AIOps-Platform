@@ -1,6 +1,6 @@
 """诊断 run / 告警查询 API — 持久化层的读取路径.
 
-写入侧在 webhook (record_alert / start_run / finish_run), 这里补齐读取:
+告警接入与诊断结果由调度模块写入，这里负责读取。
   GET /runs           分页列表 (时间倒序, 可按 status 过滤)
   GET /runs/{id}      单条详情 + 工具调用明细 + HITL 审计
   GET /alerts         告警聚合列表 (时间倒序, occurrence_count 保留)
@@ -19,7 +19,8 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 
 from app.db import session as db_session
-from app.db.models import Alert, DiagnosticRun, HitlAuditLog, ToolExecution
+from app.db.dispatch import normalize_fingerprint
+from app.db.models import Alert, AlertDispatch, DiagnosticRun, HitlAuditLog, ToolExecution
 from app.schemas.common import ApiResponse
 
 router = APIRouter(prefix="/runs", tags=["runs"])
@@ -68,6 +69,11 @@ class HitlItem(BaseModel):
 
 class RunDetailData(BaseModel):
     run: RunSummary
+    input_tokens: int = 0
+    output_tokens: int = 0
+    delivery_count: int | None = None
+    queue_ms: int | None = None
+    experts: list[str] = Field(default_factory=list)
     tool_executions: List[ToolExecItem]
     hitl_audit: List[HitlItem]
 
@@ -112,7 +118,7 @@ def _degraded() -> ApiResponse[RunListData]:
 async def list_runs(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
-    status: Optional[str] = Query(None, description="按状态过滤: RUNNING/SUCCESS/FAILED/WAITING_HITL"),
+    status: Optional[str] = Query(None, description="按状态过滤: QUEUED/RUNNING/SUCCESS/FAILED/WAITING_HITL"),
 ) -> ApiResponse[RunListData]:
     if not db_session.persistence_enabled:
         return _degraded()
@@ -185,7 +191,14 @@ async def get_run(run_id: str) -> ApiResponse[RunDetailData]:
                 )
             ).scalars().all()
 
+            job = await sess.get(AlertDispatch, run_id)
+            queue_ms = None
+            if job and job.started_at:
+                queue_ms = max(0, int((job.started_at - r.created_at).total_seconds() * 1000))
             detail = RunDetailData(
+                input_tokens=r.input_tokens, output_tokens=r.output_tokens,
+                delivery_count=job.delivery_count if job else None,
+                experts=job.experts if job else [], queue_ms=queue_ms,
                 run=RunSummary(
                     run_id=r.id,
                     session_id=r.session_id,
@@ -278,9 +291,8 @@ async def get_alert(fingerprint: str) -> ApiResponse[AlertDetailData]:
         return ApiResponse(code="DEGRADED", message="持久化不可用", data=None)  # type: ignore[arg-type]
     try:
         async with db_session.get_session() as sess:
-            a = (
-                await sess.execute(select(Alert).where(Alert.fingerprint == fingerprint))
-            ).scalar_one_or_none()
+            key = normalize_fingerprint(fingerprint)
+            a = await sess.scalar(select(Alert).where(Alert.fingerprint == key))
             if a is None:
                 return ApiResponse(code="NOT_FOUND", message=f"告警 {fingerprint} 不存在", data=None)  # type: ignore[arg-type]
 
