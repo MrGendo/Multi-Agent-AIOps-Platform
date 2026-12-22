@@ -106,7 +106,9 @@ def test_sse_stream_error_termination(client, monkeypatch):
     assert types[0] == "start", types
     assert types[-1] == "error", types
     err = events[-1]
-    assert "LLM 网络中断" in err["message"]
+    # 原始异常可能包含供应商回包和请求内容，只保留类型与可行动的提示。
+    assert "诊断中断" in err["message"] and "LLM 网络中断" not in err["message"]
+    assert err["stage"] == "stream_failure"
     assert err["data"]["error_type"] == "RuntimeError"
 
 

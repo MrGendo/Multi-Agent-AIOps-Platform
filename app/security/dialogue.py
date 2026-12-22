@@ -346,6 +346,7 @@ async def dialogue_turn(session: TriageSession, user_input: str) -> Dict[str, An
     new_severity = update.severity if update.severity in SEVERITIES else session.severity
 
     verdict_changed = new_verdict != session.verdict
+    session.confidence = update.confidence
     session.verdict = new_verdict
     session.severity = new_severity
     session.turns.append(DialogueTurn(role="assistant", content=update.reply))

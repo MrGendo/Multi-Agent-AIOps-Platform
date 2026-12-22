@@ -2,7 +2,7 @@
 
 场景: 诊断产出可自愈方案 → 图在 action_executor 前中断 (HITL) →
 人类批准 (update_state remediation_approved=True) → resume →
-action_executor 真实执行并追加结果到报告.
+仅模拟处置并追加结果，不操作主机。
 
 验证点:
   - 图确实停在 action_executor 之前 (interrupt 生效)
@@ -17,7 +17,7 @@ from typing import List
 import pytest
 from langchain_core.messages import AIMessage
 
-import app.agents.action_executor as action_mod
+import app.services.aiops_service as service
 import app.agents.critic as critic_mod
 import app.agents.executor as executor_mod
 import app.agents.merger as merger_mod
@@ -83,16 +83,14 @@ def hitl_e2e(monkeypatch):
     monkeypatch.setattr(executor_mod, "get_chat_llm", lambda **kw: noop)
     executor_mod._agent_cache.clear()
 
-    # 加速: action_executor 里的模拟 sleep 缩短 (函数内 import asyncio)
-    import asyncio as real_asyncio
+    from unittest.mock import AsyncMock, Mock
 
-    real_sleep = real_asyncio.sleep
-
-    async def fast_sleep(sec):  # noqa: ANN001
-        await real_sleep(0.01)
-
-    monkeypatch.setattr(real_asyncio, "sleep", fast_sleep)
-    return {}
+    monkeypatch.setattr(orchestrator_mod, "get_vector_store", Mock(
+        return_value=Mock(similarity_search=Mock(return_value=[]))
+    ))
+    monkeypatch.setattr(service, "consolidate_diagnosis_report", AsyncMock())
+    monkeypatch.setattr(service.chat_memory, "append_diagnosis_report", AsyncMock())
+    monkeypatch.setattr(service, "_graph", None)
 
 
 CFG = {"recursion_limit": 60, "configurable": {"thread_id": "hitl-1"}}
@@ -116,9 +114,9 @@ async def test_hitl_interrupt_then_approve(hitl_e2e):
     await graph.aupdate_state(CFG, {"remediation_approved": True})
     state2 = await graph.ainvoke(None, config=CFG)
 
-    # 自愈执行结果追加进最终报告
+    # 模拟不构成恢复证明。
     final = state2.get("response", "")
-    assert "已授权执行" in final or "自愈" in final, final[-200:]
+    assert "模拟" in final and "未修改" in final and "系统目前状态正常" not in final
 
 
 async def test_hitl_reject_blocks_execution(hitl_e2e):
@@ -136,7 +134,45 @@ async def test_hitl_reject_blocks_execution(hitl_e2e):
     await graph.aupdate_state(cfg2, {"remediation_approved": False})
     state2 = await graph.ainvoke(None, config=cfg2)
 
-    # 防御生效: 未授权 → 不执行, remediation_plan 被标记失败
-    assert "未获得授权" in state2.get("remediation_plan", ""), state2.get("remediation_plan")
-    final = state2.get("response", "")
-    assert "已授权执行" not in final
+    assert state2["response"].startswith(state1["response"])
+    assert "已拒绝" in state2["response"] and "未执行" in state2["response"]
+
+
+@pytest.mark.parametrize("approved,outcome", [(True, "simulated"), (False, "declined")])
+async def test_resume_outcome_and_replay(hitl_e2e, approved, outcome):
+    async def run(resume):
+        return [ev async for ev in service.stream_diagnose(
+            "" if resume else "订单服务内存泄漏告警", session_id="approval-1",
+            resume_action=resume, action_approved=approved,
+        )]
+
+    first = await run(False)
+    assert first[-1]["type"] == "complete"
+    assert first[-1]["data"]["outcome"] == "waiting_approval"
+    assert next(e for e in first if e["type"] == "action_request")["data"]["simulation"]
+    result = await run(True)
+    assert result[-1]["data"]["outcome"] == outcome
+    assert any(e["stage"] == "action_" + outcome for e in result)
+    assert service.consolidate_diagnosis_report.call_count == 1
+    again = await run(True)
+    assert again[-1]["stage"] == "approval_unavailable" and again[-1]["type"] == "error"
+    assert not any(e["type"] == "report" for e in again)
+
+
+async def test_unknown_approval_does_not_run_graph(hitl_e2e):
+    result = [e async for e in service.stream_diagnose("", session_id="expired", resume_action=True)]
+    assert result[-1]["stage"] == "approval_unavailable"
+    assert not any(e["type"] == "complete" for e in result)
+
+
+async def test_diagnosis_cannot_overwrite_pending_or_closed_session(hitl_e2e):
+    async def run(resume=False):
+        return [e async for e in service.stream_diagnose(
+            "" if resume else "演练", session_id="single-diagnosis", resume_action=resume,
+        )]
+
+    assert (await run())[-1]["data"]["outcome"] == "waiting_approval"
+    assert (await run())[-1]["stage"] == "session_in_use"
+    assert (await run(True))[-1]["data"]["outcome"] == "declined"
+    assert (await run())[-1]["stage"] == "session_in_use"
+    assert not service._active_sessions

@@ -47,11 +47,11 @@ async def remediation_planner_node(state: PlanExecuteState) -> PlanExecuteState:
             model_name=model,
         )
     except Exception as e:
-        logger.exception(f"[RemediationPlanner] 生成修复方案失败: {e}")
+        logger.error(f"[RemediationPlanner] 生成处置建议失败，异常类型为 {type(e).__name__}")
         return {"remediation_plan": "", "remediation_error": True}
         
     if plan.has_remediation and plan.plan_text.strip():
-        logger.info(f"[RemediationPlanner] 提议自愈方案: {plan.plan_text}")
+        logger.info("[RemediationPlanner] 已生成待确认的处置建议")
         return {
             "remediation_plan": plan.plan_text,
             "remediation_approved": False  # 初始化为未授权

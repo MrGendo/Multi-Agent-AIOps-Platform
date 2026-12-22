@@ -16,13 +16,13 @@ from app.db.persistence import RESULT_PREVIEW_MAX_CHARS, persistence
 
 
 @pytest.fixture(autouse=True)
-def _fresh_db(tmp_path):
+async def _fresh_db(tmp_path):
     """每个测试用独立 SQLite 文件, 测完清理全局状态与 DATABASE_URL 环境变量."""
     url = f"sqlite+aiosqlite:///{tmp_path}/test.db"
     db_session.reset_for_tests(url)
     yield
-    # asyncio engine 需要事件循环内 dispose; 直接清引用交由 GC, 状态复位是关键
-    db_session.reset_for_tests()
+    # 在事件循环结束前关闭连接，避免 SQLite 后台线程向已关闭的循环投递结果。
+    await db_session.close_db()
     import os
 
     os.environ.pop("DATABASE_URL", None)

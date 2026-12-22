@@ -36,8 +36,9 @@
     --surface-hover: #e9eaec;
     --text-1: #08090a;
     --text-2: #333740;
-    --text-3: #62666d;
-    --text-4: #8a8f98;
+    --text-3: #595f69;
+    --text-4: #676d78;
+    --text-dim: var(--text-3);
     --accent: #5e6ad2;
     --accent-bright: #5e6ad2;
     --accent-hover: #7170ff;
@@ -127,15 +128,20 @@ body {
 .skill-strip {
     background: rgba(255, 255, 255, 0.02);
     border: 1px solid var(--border-subtle);
-    border-radius: 10px; padding: 14px 16px; margin-bottom: 18px;
+    border-radius: 10px; padding: 10px 14px; min-width: 0;
 }
-.skill-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+.skill-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; cursor: pointer; }
+.skill-head::before { content: "▸"; color: var(--text-3); }
+.skill-strip[open] .skill-head::before { content: "▾"; }
+.skill-head .skill-banner { margin-left: auto; }
+#aiops-status { color: var(--text-2); }
+#aiops-report { min-width: 0; overflow-wrap: anywhere; }
+#aiops-report:empty { display: none; }
 .skill-banner {
     font-size: 11.5px; color: var(--text-1);
     background: var(--accent); padding: 3px 12px; border-radius: 9999px;
 }
-.skill-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
-@media (min-width: 900px) { .skill-grid { grid-template-columns: repeat(6, 1fr); } }
+.skill-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(160px, 100%), 1fr)); gap: 8px; margin-top: 10px; }
 .skill-card {
     background: rgba(255, 255, 255, 0.03);
     border: 1px solid var(--border-subtle);
@@ -247,7 +253,7 @@ body {
 /* ---------- AIOps grid ---------- */
 /* 全横排布局: 行1 输入+按钮 → 行2 监控条 → 行3 步骤轨道 → 行4 DAG+报告
    节奏: 组间 24px / 组内 12px, 区块标题带底部分区线 (2026-09-07 排版优化) */
-.aiops-grid { display: grid; grid-template-columns: 1fr; gap: 12px; min-width: 0; }
+.aiops-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; min-width: 0; }
 .aiops-results { margin-top: 12px; }
 .aiops-inputrow { display: grid; grid-template-columns: 1fr auto; gap: 12px; align-items: stretch; min-width: 0; }
 .aiops-inputrow #aiops-query { min-width: 0; min-height: 46px; }
@@ -435,7 +441,9 @@ body {
     display: flex; flex-direction: column; gap: 10px;
 }
 .chat-input-row { display: flex; align-items: center; gap: 8px; }
-#chat-input {
+.chat-input-row .btn-primary { flex: 0 0 auto; }
+.chat-input-row input { min-width: 0; }
+#secops-dlg-input, #chat-input {
     flex: 1; padding: 10px 12px; font-size: 13px; color: var(--text-1);
     background: rgba(255, 255, 255, 0.02); border: 1px solid var(--border);
     border-radius: 8px; outline: none; font-family: inherit;
@@ -788,7 +796,7 @@ body {
 }
 
 @media (max-width: 1000px) {
-    .secops-midrow { grid-template-columns: 1fr; }
+    .secops-midrow { grid-template-columns: minmax(0, 1fr); }
 }
 
 /* ============ SecOps 攻击链路推演 / 漏洞通俗解读 (report 扩展字段) ============ */
@@ -965,6 +973,8 @@ body {
 
 /* ============ 关联研判聊天流 ============ */
 .secops-corr { display: flex; flex-direction: column; }
+.secops-corr .panel-head { gap: 8px; }
+.secops-corr-msgs .msg { overflow-wrap: anywhere; }
 .secops-corr .chat-input-row { padding: 8px 14px 12px; margin: 0; }
 .secops-corr-msgs { min-height: 200px; max-height: 420px; height: 320px; }
 /* 输入框复用单条研判输入样式 (ID 选择器并列, 2026-09-17 白底事故教训) */
@@ -1194,3 +1204,39 @@ body {
 .history-item { position: relative; }
 .history-item .h-del { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); opacity: 0; transition: opacity .15s; padding: 0 6px; }
 .history-item:hover .h-del { opacity: .85; }
+
+/* 回执查询收起时只占一行，展开后用同一组指标对照排队和诊断耗时。 */
+.run-lookup { color: var(--text-2); font-size: 13px; min-width: 0; }
+.run-lookup summary { color: var(--text-2); cursor: pointer; width: fit-content; }
+.run-lookup summary:hover { color: var(--accent-hover); }
+.run-lookup[open] { padding: 14px; background: var(--panel); border: 1px solid var(--border); border-radius: 12px; }
+#run-form { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 12px; }
+#run-id { flex: 1 1 300px; min-width: 0; max-width: 430px; background: var(--surface);
+    border: 1px solid var(--border); border-radius: 7px; padding: 9px; font: 13px var(--mono); color: var(--text-1); }
+#run-result:not(:empty) { margin-top: 12px; line-height: 1.7; }
+#run-result dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 12px; margin-top: 14px; }
+#run-result dt { color: var(--text-3); font-size: 12px; }
+#run-result dd { margin: 0; color: var(--text-1); font: 14px var(--mono); overflow-wrap: anywhere; }
+.run-state { margin-right: 6px; color: var(--text-1); }
+.run-state.failed { color: var(--red); }
+.run-state.waiting_hitl { color: var(--amber); }
+.run-state.success { color: var(--green); }
+.hitl-block .hitl-title { color: var(--text-1); }
+.hitl-block + button { margin-top: 12px; }
+@media (max-width: 640px) {
+    .brand-text p { display: none; }
+    #health-text { max-width: 110px; }
+    .aiops-inputrow { grid-template-columns: minmax(0, 1fr); }
+    .aiops-inputrow #aiops-query { min-height: 64px; }
+    .btn-row-inline, .panel-head, .hitl-actions, .secops-mode-switch { flex-wrap: wrap; }
+    .mode-chip { padding: 6px 10px; }
+    .email-inputrow { grid-template-columns: minmax(0, 1fr); }
+    .secops-pipeline { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .secops-stage { min-width: 0; overflow-wrap: anywhere; }
+    .history-item { flex-wrap: wrap; padding-right: 28px; }
+    .history-item .h-meta { flex-basis: 100%; }
+    .chat-wrap .chat-input-row { flex-wrap: wrap; }
+    #chat-input { flex-basis: 100%; }
+    #chat-send { margin-left: auto; }
+    .tab-btn { padding-inline: 10px; }
+}

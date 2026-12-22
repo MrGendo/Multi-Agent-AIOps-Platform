@@ -7,6 +7,20 @@ on:
     branches: [main]
 
 jobs:
+  workbench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - name: 工作台浏览器回归
+        run: |
+          for file in frontend/*.js; do node --check "$file"; done
+          npm install --ignore-scripts --no-audit --no-fund --prefix "$RUNNER_TEMP/workbench" playwright-core@1.66.1
+          NODE_PATH="$RUNNER_TEMP/workbench/node_modules" node --test tests/workbench.test.cjs
+
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 15

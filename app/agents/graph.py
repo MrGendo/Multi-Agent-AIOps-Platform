@@ -31,7 +31,7 @@
 from typing import Literal
 
 from langgraph.checkpoint.memory import MemorySaver
-from langgraph.constants import Send
+from langgraph.types import Send
 from langgraph.graph import END, START, StateGraph
 from loguru import logger
 

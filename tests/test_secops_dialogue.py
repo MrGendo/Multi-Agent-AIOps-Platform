@@ -149,6 +149,7 @@ class TestDialogue:
         )
         assert result["verdict"] == "malicious"
         assert result["verdict_changed"] is True
+        assert s.to_dict()["confidence"] == result["confidence"] == 0.88
         assert len(s.turns) == 2  # user + assistant
 
     async def test_dialogue_llm_failure_fail_soft(self, monkeypatch, tmp_path):

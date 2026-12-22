@@ -154,3 +154,39 @@ async def test_chat_history_roundtrip(client, monkeypatch):
     resp2 = client.delete("/api/v1/chat/sessions/sess-1")
     assert resp2.status_code == 200
     assert "sess-1" not in store
+
+
+@pytest.mark.parametrize(("path", "body"), [
+    ("chat/stream", {"question": "  "}),
+    ("aiops/diagnose", {"query": "  "}),
+    ("aiops/diagnose", {"resume_action": True}),
+    ("aiops/diagnose", {"query": "合成告警", "session_id": " "}),
+    ("secops/triage", {"query": "  "}),
+    ("secops/email/triage", {"raw_email": "  "}),
+    ("secops/correlation", {"message": " "}),
+    ("secops/correlation", {"message": "事件", "cid": "x" * 129}),
+])
+def test_reject_empty_stream_input(client, path, body):
+    assert client.post(f"/api/v1/{path}", json=body).status_code == 422
+
+
+def test_validation_does_not_echo_raw_request(client):
+    marker = "SYNTHETIC_INPUT"
+    response = client.post("/api/v1/chat/stream", json={"question": marker * 210})
+    assert response.status_code == 422
+    assert marker not in response.text
+    assert response.json()["data"]["detail"][0]["loc"][-1] == "question"
+
+
+def test_chat_error_is_terminal(client, monkeypatch):
+    import json
+
+    from app.services import rag_service
+
+    async def failure(*args, **kwargs):
+        yield {"type": "error", "message": "服务中断"}
+
+    monkeypatch.setattr(rag_service, "stream_chat", failure)
+    reply = client.post("/api/v1/chat/stream", json={"question": "离线合成问题"})
+    events = [json.loads(line[6:]) for line in reply.text.splitlines() if line.startswith("data: ")]
+    assert [item["type"] for item in events] == ["error"]

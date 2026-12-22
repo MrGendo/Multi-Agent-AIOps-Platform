@@ -1,6 +1,7 @@
 [tool.pytest.ini_options]
 # 离线单测约定: 不依赖 LLM / Milvus / Redis / MCP / 网络, 全部 mock.
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 # -p no:cacheprovider: 避免与其他并行运行的 pytest 争用 .pytest_cache
 addopts = "-p no:cacheprovider -q"

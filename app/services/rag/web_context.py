@@ -16,7 +16,6 @@ from loguru import logger
 
 from app.config import settings
 from app.core.web_search import format_results, get_provider, search
-import app.services.chat_memory as chat_memory
 
 
 _SENSITIVE_WEB_PATTERNS = (
@@ -30,39 +29,6 @@ _SENSITIVE_WEB_PATTERNS = (
 _BLOCKED_WEB_KEYWORDS = (
     "password", "passwd", "api_key", "api-key", "token", "secret", "私钥",
 )
-
-
-_REPORT_TERM_RE = re.compile(
-    r"""
-    [A-Za-z][A-Za-z0-9_.\-]{1,}
-    |
-    [A-Za-z0-9_.\-]*\.exe
-    |
-    [\u4e00-\u9fffA-Za-z0-9_.\-]*(?:进程|服务|程序|工具|容器|镜像|实例|虚拟机|内存|磁盘|CPU)[\u4e00-\u9fffA-Za-z0-9_.\-]*
-    """,
-    re.IGNORECASE | re.VERBOSE,
-)
-
-_REPORT_TERM_STOPWORDS = {
-    "什么", "怎么", "为什么", "刚刚", "刚才", "之前", "前面", "说的", "这个", "那个",
-    "帮我", "一下", "可以", "联网", "搜索", "查询", "诊断", "报告", "问题", "原因",
-    "cpu", "gpu", "ram", "mb", "gb", "kb", "ms", "pid",
-    "what", "why", "how", "the", "and", "for", "with", "this", "that",
-}
-
-_WEB_QUERY_PREFIX_RE = re.compile(
-    r"^\s*(?:请)?(?:帮我)?(?:联网(?:搜索|查询|查找|看看|看一下|查一下)?|搜索|查询|查找|查一下|看一下)[：:\s，,、-]*",
-    re.IGNORECASE,
-)
-
-def _normalize_web_query(query: str) -> str:
-    normalized = re.sub(r"\s+", " ", query.strip())
-    for _ in range(3):
-        updated = _WEB_QUERY_PREFIX_RE.sub("", normalized).strip()
-        if updated == normalized:
-            break
-        normalized = updated
-    return normalized
 
 
 def _allowed_web_keywords() -> list[str]:
@@ -94,21 +60,6 @@ def _web_query_block_reason(text: str) -> str:
     return ""
 
 
-def _extract_report_terms(text: str) -> set[str]:
-    terms: set[str] = set()
-    for raw in _REPORT_TERM_RE.findall(text or ""):
-        term = raw.strip("`'\"“”‘’,。！？；：:;,.()()[]【】<>《》")
-        if not term:
-            continue
-        lower = term.lower()
-        if len(lower) < 2 or lower in _REPORT_TERM_STOPWORDS:
-            continue
-        if lower.isdigit():
-            continue
-        terms.add(lower)
-    return terms
-
-
 def build_restricted_web_query(
     rewritten_question: str,
     *,
@@ -127,15 +78,14 @@ def build_restricted_web_query(
     if block_reason:
         return "", [], block_reason
 
-    query = _normalize_web_query(rewritten_question)
-    if not query:
-        return "", [], "查询为空"
-
-    topics = _extract_web_topics(rewritten_question)
+    # 用户的问题不能自己证明某个词已在报告中出现。外发内容仅由配置词组成。
+    context = [summary, *(extra_reports or [])]
+    context.extend(m["content"] for m in recent_messages if m.get("role") == "assistant")
+    known = set(_extract_web_topics("\n".join(context)))
+    topics = [word for word in _extract_web_topics(rewritten_question) if word in known][:3]
     if not topics:
-        topics = list(_extract_report_terms(query))[:3]
-
-    return query[:180].strip(), topics, ""
+        return "", [], "当前会话没有可引用的已配置技术主题，已跳过联网"
+    return " ".join(topics), topics, ""
 
 
 async def build_web_context(
@@ -144,6 +94,7 @@ async def build_web_context(
     summary: str,
     recent_messages: list[dict[str, Any]],
     enabled: bool,
+    extra_reports: list[str] | None = None,
 ) -> tuple[str, list[str], list[dict[str, Any]], str]:
     """联网搜索 + 拼 context.
 
@@ -157,13 +108,6 @@ async def build_web_context(
     if not settings.rag_chat_web_search_enabled:
         reason = "联网搜索未启用: RAG_CHAT_WEB_SEARCH_ENABLED=false"
         return f"({reason})", [], [], reason
-
-    try:
-        recent_reports = await chat_memory.get_recent_diagnosis_reports(limit=3)
-    except Exception as e:
-        logger.warning(f"[rag-web] 读取最近诊断报告失败: {type(e).__name__}: {e}")
-        recent_reports = []
-    extra_reports = [r.get("report") or "" for r in recent_reports if r.get("report")]
 
     query, topics, blocked = build_restricted_web_query(
         rewritten_question,

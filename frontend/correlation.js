@@ -4,44 +4,16 @@
 // ============================================================
 let corrCid = null;            // 当前关联会话 id
 let corrTurns = 0;             // 已完成轮数 (≥1 才亮「生成报告」)
-let corrAbort = null;          // AbortController
 let corrReportMd = "";         // 最近报告的 markdown 源 (导出/复制用)
-let corrDispTarget = "";       // 处置登记目标: "single" 或 corrCid
 
-// --- 模式切换 (三态: 单条 / 关联 / 邮件, 互斥显示) ---
-// 各模式专属区块清单; 结果类区块 (报告/处置/引导等) 切走即隐藏, 切回不恢复 — 需重新研判
-const SECOPS_MODE_BLOCKS = {
-    single: ["secops-single-input", "secops-midrow", "secops-report", "secops-attack-chain",
-             "secops-vuln-explains", "secops-disposition", "secops-guidance", "secops-dialogue-wrap"],
-    corr:   ["secops-corr-wrap", "secops-corr-report", "secops-corr-report-actions", "secops-corr-cost"],
-    email:  ["secops-email-wrap"],
-};
-// 切回时不主动显示的区块 (初始即 hidden, 由研判流程按需亮出)
-const SECOPS_RESULT_BLOCKS = new Set([
-    "secops-report", "secops-attack-chain", "secops-vuln-explains", "secops-disposition",
-    "secops-guidance", "secops-dialogue-wrap", "secops-corr-report", "secops-corr-report-actions",
-    "secops-corr-cost", "secops-email-report",
-]);
-
+// 只切换外层容器。已显示的报告和进行中的输出都留在各自的工作区。
 function switchSecopsMode(mode) {
-    const chip = document.getElementById(`secops-mode-${mode}`);
-    if (!chip) return;
-    document.querySelectorAll(".secops-mode-switch .mode-chip").forEach((c) => {
-        const on = c === chip;
-        c.classList.toggle("on", on);
-        c.setAttribute("aria-pressed", String(on));
-    });
-    for (const [m, ids] of Object.entries(SECOPS_MODE_BLOCKS)) {
-        const active = m === mode;
-        for (const id of ids) {
-            const el = document.getElementById(id);
-            if (!el) continue;
-            if (!active) {
-                el.classList.add("hidden");           // 非当前模式: 一律隐藏
-            } else if (!SECOPS_RESULT_BLOCKS.has(id)) {
-                el.classList.remove("hidden");        // 当前模式: 常驻骨架显示, 结果类留给流程控制
-            }
-        }
+    for (const name of ["single", "corr", "email"]) {
+        const active = name === mode;
+        const chip = document.getElementById("secops-mode-" + name);
+        chip.classList.toggle("on", active);
+        chip.setAttribute("aria-pressed", String(active));
+        document.getElementById("secops-" + name + "-wrap").classList.toggle("hidden", !active);
     }
 }
 document.getElementById("secops-mode-single").addEventListener("click", () => switchSecopsMode("single"));
@@ -70,84 +42,84 @@ function corrToolCard(name, args, result) {
 async function sendCorrMsg() {
     const input = document.getElementById("secops-corr-input");
     const text = input.value.trim();
-    if (!text) return;
+    if (!text || document.getElementById("secops-corr-send").disabled) return;
     input.value = "";
     corrAppend(escapeHtml(text).replace(/\n/g, "<br>"), "msg msg-user");
 
     const statusEl = document.getElementById("secops-corr-status");
-    const sendBtn = document.getElementById("secops-corr-send");
     statusEl.textContent = "关联分析中…";
-    sendBtn.disabled = true;
-    corrAbort = new AbortController();
+    setCorrBusy(true);
     const t0 = performance.now();
-    let llmCalls = 0;
+    let answered = false, degraded = false;
 
     try {
         const resp = await fetch(`${API}/secops/correlation`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ cid: corrCid || "", message: text }),
-            signal: corrAbort.signal,
         });
-        if (!resp.ok) {
-            const e = await resp.json().catch(() => ({}));
-            throw new Error(e.detail || `HTTP ${resp.status}`);
-        }
-        const reader = resp.body.getReader();
-        const decoder = new TextDecoder();
-        let buf = "";
-        for (;;) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            buf += decoder.decode(value, { stream: true });
-            let idx;
-            while ((idx = buf.indexOf("\n")) >= 0) {
-                const line = buf.slice(0, idx).trim();
-                buf = buf.slice(idx + 1);
-                if (!line.startsWith("data: ")) continue;
-                let ev = null;
-                try { ev = JSON.parse(line.slice(6)); } catch { continue; }
-                const t = ev.type, d = ev.data || {};
-                if (d.cid) corrCid = d.cid; // 任意事件带 cid 即兜底持有
-                if (t === "corr_alert_added") {
-                    corrAppend(`<span class="f-tag tag-triage">收录</span> 第 ${d.alert_index + 1} 条告警已入会话 <span class="t-dim">${escapeHtml(String(d.raw || "").slice(0, 120))}</span>`, "msg msg-sys");
-                } else if (t === "corr_tool_call") {
-                    llmCalls += 0; // 工具事件不计 LLM; llm_calls 由 corr_assistant 带
-                    corrAppend(corrToolCard(d.name, JSON.stringify(d.args || {}), d.result), "msg msg-tool");
-                } else if (t === "corr_assistant") {
-                    corrTurns += 1;
-                    document.getElementById("secops-corr-report-btn").disabled = false;
-                    const a = d.answer || d; // 模块层嵌套 {answer}, API 层平铺 — 两边都兼容
-                    const pts = (a.correlation_points || []).map((p) => `<li>${escapeHtml(p)}</li>`).join("");
-                    const hints = (a.next_hints || []).map((h) => `<li>${escapeHtml(h)}</li>`).join("");
-                    corrAppend(
-                        `${escapeHtml(a.summary || "")}` +
-                        (pts ? `<div class="corr-pts"><span class="t-dim">本轮关联点:</span><ul>${pts}</ul></div>` : "") +
-                        (hints ? `<div class="corr-pts"><span class="t-dim">建议下一步:</span><ul>${hints}</ul></div>` : ""),
-                    );
-                    const cost = document.getElementById("secops-corr-cost");
-                    cost.classList.remove("hidden");
-                    cost.textContent = `耗时 ${((performance.now() - t0) / 1000).toFixed(1)}s · LLM 调用 ${d.llm_calls ?? "—"} 次`;
-                    statusEl.textContent = "就绪 — 可继续粘贴下一条告警, 或生成关联报告";
-                } else if (t === "corr_error") {
-                    corrAppend(`<span class="f-tag tag-critic">异常</span> ${escapeHtml(d.message || "")}`, "msg msg-sys");
-                }
+        await consumeSSE(resp, ev => {
+            // 线上协议把 cid 与 answer 放在顶层，兼容早期嵌套事件。
+            const t = ev.type, d = ev.data || ev;
+            if (d.cid) corrCid = d.cid; // 任意事件带 cid 即兜底持有
+            if (t === "corr_alert_added") {
+                corrAppend(`<span class="f-tag tag-triage">收录</span> 第 ${d.alert_index + 1} 条告警已入会话 <span class="t-dim">${escapeHtml(String(d.raw || "").slice(0, 120))}</span>`, "msg msg-sys");
+            } else if (t === "corr_tool_call") {
+                corrAppend(corrToolCard(d.name, JSON.stringify(d.args || {}), d.result), "msg msg-tool");
+            } else if (t === "corr_assistant") {
+                answered = true;
+                const a = d.answer || d; // 模块层嵌套 {answer}, API 层平铺 — 两边都兼容
+                degraded = Boolean(a.llm_failed);
+                const pts = (a.correlation_points || []).map((p) => `<li>${escapeHtml(p)}</li>`).join("");
+                const hints = (a.next_hints || []).map((h) => `<li>${escapeHtml(h)}</li>`).join("");
+                corrAppend(
+                    `${escapeHtml(a.summary || "")}` +
+                    (pts ? `<div class="corr-pts"><span class="t-dim">本轮关联点:</span><ul>${pts}</ul></div>` : "") +
+                    (hints ? `<div class="corr-pts"><span class="t-dim">建议下一步:</span><ul>${hints}</ul></div>` : ""),
+                );
+                const cost = document.getElementById("secops-corr-cost");
+                cost.classList.remove("hidden");
+                cost.textContent = "本轮耗时 " + ((performance.now() - t0) / 1000).toFixed(1) + " 秒";
             }
-        }
+        });
+        if (!answered || !corrCid) throw new Error("未收到关联结果，请核对后重试");
+        corrTurns++;
+        statusEl.textContent = degraded ? "告警已保存，研判暂不可用" : "可继续补充告警，或生成关联报告";
     } catch (e) {
-        if (e.name !== "AbortError") corrAppend(`发送失败: ${escapeHtml(e.message)}`, "msg msg-sys");
-        statusEl.textContent = "就绪";
+        corrAppend("本轮未完成，" + escapeHtml(e.message), "msg msg-sys");
+        statusEl.textContent = "研判未完成";
     } finally {
-        sendBtn.disabled = false;
+        setCorrBusy(false);
     }
 }
+
+function setCorrBusy(busy) {
+    const locked = busy || Boolean(corrReportMd);
+    document.getElementById("secops-corr-send").disabled = locked;
+    document.getElementById("secops-corr-input").disabled = locked;
+    document.getElementById("secops-corr-report-btn").disabled = locked || !corrTurns;
+    document.getElementById("secops-corr-new").disabled = busy || !corrCid;
+}
+
+document.getElementById("secops-corr-new").addEventListener("click", () => {
+    corrCid = null;
+    corrReportMd = "";
+    corrTurns = 0;
+    for (const id of ["report", "report-actions", "cost"]) {
+        document.getElementById("secops-corr-" + id).classList.add("hidden");
+    }
+    setText("secops-corr-messages", "");
+    setText("secops-corr-disp-result", "");
+    setText("secops-corr-status", "新会话，等待第一条告警");
+    setCorrBusy(false);
+    document.getElementById("secops-corr-input").focus();
+});
 
 // --- 生成关联报告 ---
 async function generateCorrReport() {
     if (!corrCid || !corrTurns) return;
-    const btn = document.getElementById("secops-corr-report-btn");
     const statusEl = document.getElementById("secops-corr-status");
-    btn.disabled = true;
+    setCorrBusy(true);
     statusEl.textContent = "汇总攻击链生成关联报告…";
     corrAppend("<span class=\"f-tag tag-analyst\">报告</span> 正在汇总会话内全部告警与调查发现…", "msg msg-sys");
     try {
@@ -156,15 +128,17 @@ async function generateCorrReport() {
             headers: { "Accept": "application/json" },
         });
         const data = await resp.json();
-        if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+        if (!resp.ok || data.error || data.llm_failed) {
+            throw new Error(data.message || data.detail || "报告未生成，可在本会话重试");
+        }
         renderCorrReport(data.report || data);
-        statusEl.textContent = "关联报告已生成";
+        statusEl.textContent = "本会话已结案，新增告警请开新会话";
         corrAppend("<span class=\"f-tag tag-analyst\">报告</span> 关联报告已生成, 见下方报告区", "msg msg-sys");
     } catch (e) {
         corrAppend(`生成失败: ${escapeHtml(e.message)}`, "msg msg-sys");
-        statusEl.textContent = "就绪";
+        statusEl.textContent = "报告未生成，可重试";
     } finally {
-        btn.disabled = false;
+        setCorrBusy(false);
     }
 }
 
@@ -180,7 +154,7 @@ function renderCorrReport(r) {
     const acts = (r.response_actions || []).map((a) => `<li>${escapeHtml(a)}</li>`).join("");
     const mitre = (r.mitre || []).map((m) => `<span class="mitre-chip">${escapeHtml(m)}</span>`).join(" ");
     el.innerHTML = `
-        <h3>关联研判报告 <span class="verdict-badge">${VERDICT_LABEL[r.verdict]?.text || r.verdict || "?"}</span> <span class="t-dim">${escapeHtml(r.severity || "")} · 置信度 ${typeof r.confidence === "number" ? (r.confidence * 100).toFixed(0) + "%" : "—"}</span></h3>
+        <h3>关联研判报告 <span class="verdict-badge">${escapeHtml(VERDICT_LABEL[r.verdict]?.text || r.verdict || "?")}</span> <span class="t-dim">${escapeHtml(r.severity || "")} · 置信度 ${typeof r.confidence === "number" ? (r.confidence * 100).toFixed(0) + "%" : "—"}</span></h3>
         ${chain ? `<div class="corr-section"><h4>攻击链</h4><ol class="chain-list">${chain}</ol></div>` : ""}
         ${corrs ? `<div class="corr-section"><h4>告警关联</h4>${corrs}</div>` : ""}
         ${mitre ? `<div class="corr-section"><h4>MITRE ATT&CK</h4>${mitre}</div>` : ""}
@@ -234,11 +208,14 @@ document.getElementById("secops-corr-report-btn").addEventListener("click", gene
 const DISP_ACTION_MAP = { "已处置": "resolved", "误报": "false_positive", "搁置": "deferred" };
 
 async function submitDisposition(action, resultEl, target) {
+    const currentId = () => target === "corr" ? corrCid : lastSecopsSessionId;
+    const sid = currentId();
+    if (!sid) return;
     try {
         const body = { action: DISP_ACTION_MAP[action] || action, note: "" };
         const url = target === "corr"
-            ? `${API}/secops/correlation/${encodeURIComponent(corrCid)}/disposition`
-            : `${API}/secops/${encodeURIComponent(lastSecopsSessionId || "")}/disposition`;
+            ? `${API}/secops/correlation/${encodeURIComponent(sid)}/disposition`
+            : `${API}/secops/${encodeURIComponent(sid)}/disposition`;
         const resp = await fetch(url, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -246,9 +223,10 @@ async function submitDisposition(action, resultEl, target) {
         });
         const data = await resp.json().catch(() => ({}));
         if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
-        resultEl.textContent = `已登记: ${action}`;
+        if (!data.recorded || data.session_id !== sid) throw new Error("未收到对应会话的登记确认");
+        if (sid === currentId()) resultEl.textContent = `已登记: ${action}`;
     } catch (e) {
-        resultEl.textContent = `登记失败: ${e.message}`;
+        if (sid === currentId()) resultEl.textContent = `登记失败: ${e.message}`;
     }
 }
 

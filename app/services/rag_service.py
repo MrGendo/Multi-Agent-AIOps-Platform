@@ -51,7 +51,7 @@ def _select_rag_tools() -> list:
     try:
         all_tools = get_all_tools()
     except Exception as exc:
-        logger.warning(f"[rag] get_all_tools 失败, 退化为无工具模式: {type(exc).__name__}: {exc}")
+        logger.warning(f"[rag] get_all_tools 失败, 退化为无工具模式: {type(exc).__name__}")
         return []
     selected = [
         t for t in all_tools
@@ -91,7 +91,7 @@ async def stream_chat(
     """
     top_k = top_k or settings.rag_top_k
     logger.info(
-        f"[rag] session={session_id} | question={question[:80]}... | "
+        f"[rag] 问题长度={len(question)} | "
         f"top_k={top_k} | web_search={web_search} | mcp_tools={mcp_tools}"
     )
 
@@ -122,6 +122,8 @@ async def stream_chat(
     session = await chat_memory.load_session(session_id)
     summary = session.get("summary") or "(无)"
     recent_messages = session.get("recent_messages") or []
+    # 搜索及回答使用同一次读取的会话快照，防止生成期间混入别的诊断。
+    recent_reports = await chat_memory.get_recent_diagnosis_reports(session_id=session_id)
 
     # ---------- Stage 1: Query rewrite ----------
     need_rewrite = bool(
@@ -165,12 +167,15 @@ async def stream_chat(
             summary=session.get("summary") or "",
             recent_messages=recent_messages,
             enabled=web_search,
+            extra_reports=[item["report"] for item in recent_reports],
         )
     )
+    retrieval_failed = False
     try:
         context, hits, sources, hits_meta = await retrieve_task
     except Exception as exc:
-        logger.exception(f"[rag] 知识库检索失败, 启用降级: {exc}")
+        logger.error(f"[rag] 知识库检索失败, 启用降级: {type(exc).__name__}")
+        retrieval_failed = True
         fallback = get_agent_harness().rag_fallback(stage="retrieve", exc=exc)
         context = fallback["context"]
         hits = 0
@@ -178,7 +183,7 @@ async def stream_chat(
         hits_meta = fallback["hits_meta"]
         yield progress(
             "retrieve_degraded", "知识库检索降级", fallback["event_data"]["error_type"],
-            mark_start=True, data=fallback["event_data"],
+            mark_start=True, data={k: v for k, v in fallback["event_data"].items() if k != "error"},
         )
     if hits:
         src_preview = ", ".join(dict.fromkeys(sources[:3])) if sources else ""
@@ -186,7 +191,7 @@ async def stream_chat(
             "retrieve_done", f"检索完成, 命中 {hits} 个片段", src_preview,
             mark_start=True, data={"hits": hits_meta, "top_k": top_k, "mode": mode_text},
         )
-    else:
+    elif not retrieval_failed:
         yield progress(
             "retrieve_done", "知识库未命中相关内容", "",
             mark_start=True, data={"hits": [], "top_k": top_k, "mode": mode_text},
@@ -195,7 +200,7 @@ async def stream_chat(
     try:
         web_context, web_sources, web_hits, web_skip_reason = await web_task
     except Exception as exc:
-        logger.exception(f"[rag] 联网补充失败, 启用降级: {exc}")
+        logger.error(f"[rag] 联网补充失败, 启用降级: {type(exc).__name__}")
         fallback = get_agent_harness().web_fallback(stage="web", exc=exc)
         web_context = fallback["context"]
         web_sources = fallback["sources"]
@@ -204,7 +209,7 @@ async def stream_chat(
         if web_search:
             yield progress(
                 "web_degraded", "联网补充降级", fallback["event_data"]["error_type"],
-                mark_start=True, data=fallback["event_data"],
+                mark_start=True, data={k: v for k, v in fallback["event_data"].items() if k != "error"},
             )
     if web_search:
         if web_hits:
@@ -230,18 +235,10 @@ async def stream_chat(
         f"(hybrid={settings.rag_hybrid_enabled}, rerank={settings.rag_rerank_enabled})"
     )
 
-    # ---------- 注入最近 AIOps 诊断报告 (跨 session, 走 Redis) ----------
-    # 不依赖联网开关, 让 "刚才那个 vmmem 是什么" 这种指代追问也能找到答案.
-    # 只取 1 份, 单份截断 1200 字 (报告头 TL;DR 已足够); 想看更早请去 AIOps 页面.
-    try:
-        recent_reports = await chat_memory.get_recent_diagnosis_reports(limit=1)
-    except Exception as e:
-        logger.warning(f"[rag] 读取最近诊断报告失败: {type(e).__name__}: {e}")
-        recent_reports = []
     if recent_reports:
         diagnosis_context = "\n\n---\n\n".join(
             f"[诊断 @ {r.get('ts', '')}]\n{(r.get('report') or '')[:1200]}"
-            for r in recent_reports
+            for r in recent_reports[:1]
         )
     else:
         diagnosis_context = "(暂无最近诊断报告)"
@@ -282,10 +279,8 @@ async def stream_chat(
     if tools_enabled:
         # ===== 工具增强路径: run_parallel_agent + stream_sink 旁路 =====
         # LLM 自己决定调不调工具; 不调就 1 轮直接出答案, 调了就 2-3 轮.
-        # ContextVar set 在当前 task, asyncio.create_task 自动复制 context,
-        # 所以 tool_runner 内部 emit() 拿得到这个 sink_q.
         sink_q: asyncio.Queue[dict] = asyncio.Queue(maxsize=2048)
-        set_sink(sink_q)
+        disconnected = False
         sentinel = object()
 
         # 用 (role, content) 复用 run_parallel_agent 的输入约定. system 由它自动 prepend.
@@ -296,6 +291,7 @@ async def stream_chat(
         history_msgs.append(("user", user_prompt))
 
         async def _runner() -> dict:
+            set_sink(sink_q)
             try:
                 policy = harness.rag_tool_policy()
                 return await run_parallel_agent(
@@ -307,11 +303,9 @@ async def stream_chat(
                     max_parallel=policy.max_parallel,
                 )
             finally:
-                # 不论成功失败, 通知主循环退出消费
-                try:
-                    sink_q.put_nowait({"__sentinel__": sentinel})
-                except asyncio.QueueFull:
-                    pass
+                # 队列满时不能丢弃结束标记，否则浏览器将一直等待。断开后无消费者，直接退出。
+                if not disconnected:
+                    await sink_q.put({"__sentinel__": sentinel})
 
         runner_task = asyncio.create_task(_runner())
         try:
@@ -355,8 +349,8 @@ async def stream_chat(
             try:
                 result = await runner_task
             except Exception as exc:
-                logger.exception(f"[rag] tool runner 异常: {exc}")
-                yield {"type": "error", "message": f"工具回合失败: {type(exc).__name__}: {exc}"}
+                logger.error(f"[rag] tool runner 异常: {type(exc).__name__}")
+                yield {"type": "error", "message": "工具调用失败，请核对数据来源后重试"}
                 return
 
             # 流式 fallback (run_parallel_agent 内部 astream 抛错回退到 ainvoke) 时,
@@ -375,11 +369,14 @@ async def stream_chat(
                 full_answer = fallback
                 yield {"type": "token", "content": fallback}
         except Exception as exc:
-            logger.exception(f"[rag] 工具回合主循环异常: {exc}")
+            logger.error(f"[rag] 工具回合主循环异常: {type(exc).__name__}")
+            yield {"type": "error", "message": "工具调用失败，请核对数据来源后重试"}
+            return
+        finally:
+            disconnected = True
             if not runner_task.done():
                 runner_task.cancel()
-            yield {"type": "error", "message": f"工具回合失败: {type(exc).__name__}: {exc}"}
-            return
+            await asyncio.gather(runner_task, return_exceptions=True)
 
         if total_tokens == 0:
             total_tokens = input_tokens + output_tokens
@@ -408,8 +405,8 @@ async def stream_chat(
             if total_tokens == 0:
                 total_tokens = input_tokens + output_tokens
         except Exception as e:
-            logger.exception(f"[rag] LLM 调用失败: {e}")
-            yield {"type": "error", "message": f"LLM 调用失败: {type(e).__name__}: {e}"}
+            logger.error(f"[rag] LLM 调用失败: {type(e).__name__}")
+            yield {"type": "error", "message": "模型调用失败，请稍后重试"}
             return
 
     # ---------- 收尾: 写 memory + 输出 stats ----------
@@ -423,7 +420,7 @@ async def stream_chat(
         )
         await compact_if_needed(session_id)
     except Exception as exc:
-        logger.warning(f"[rag] memory 写入失败: {type(exc).__name__}: {exc}")
+        logger.warning(f"[rag] memory 写入失败: {type(exc).__name__}")
 
     llm_ms = int((time.perf_counter() - llm_t0) * 1000)
     total_ms = int((time.perf_counter() - total_t0) * 1000)

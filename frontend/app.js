@@ -4,6 +4,12 @@
 
 const API = "/api/v1";
 
+// 局域网通过 HTTP 访问时可能没有 randomUUID，但仍支持 getRandomValues。
+function newSessionId(prefix) {
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    return prefix + "-" + Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+}
+
 // ---------- 主题切换 (亮/暗) ----------
 const THEME_KEY = "aiops_theme";
 function applyTheme(theme) {
@@ -39,9 +45,9 @@ async function checkHealth() {
     try {
         const r = await fetch(`${API}/health/ready`);
         const data = await r.json();
-        const ready = data?.data?.status === "ready";
-        const milvusOk = data?.data?.dependencies?.milvus?.status === "ok";
-        const mcpOk = data?.data?.dependencies?.mcp?.status === "ok";
+        const health = r.ok ? data.data : data.data?.detail;
+        const ready = health?.status === "ready";
+        const mcpOk = health?.dependencies?.mcp?.status === "ok";
         const dot = document.getElementById("health-dot");
         const text = document.getElementById("health-text");
         if (ready && mcpOk) {
@@ -52,9 +58,10 @@ async function checkHealth() {
             text.textContent = "就绪 · MCP 未连";
         } else {
             dot.className = "w-3 h-3 rounded-full bg-red-500";
-            text.textContent = "Milvus 不可用";
+            text.textContent = health?.dependencies?.milvus?.status === "down" ? "知识库离线" : "服务未就绪";
         }
     } catch (e) {
+        document.getElementById("health-dot").className = "w-3 h-3 rounded-full bg-red-500";
         document.getElementById("health-text").textContent = "服务不可达";
     }
 }
@@ -257,6 +264,7 @@ window.addEventListener("resize", () => {
     traceResizeTimer = setTimeout(renderTrace, 200);
 });
 let currentSessionId = "";
+let currentReport = "";
 let lastSecopsSessionId = "";
 
 // ---- Agent 执行轨迹收集 (流程图数据源) ----
@@ -278,7 +286,9 @@ const aiopsTrace = {
         return s;
     },
     addTool(ev) {
-        const s = this.current || this.ensureStep(ev.skill, 0, "");
+        const s = ev.skill && ev.iteration
+            ? this.ensureStep(ev.skill, ev.iteration, "")
+            : this.current || this.ensureStep(ev.skill, 0, "");
         s.tools.push({
             name: ev.name, args: ev.args || "", result: ev.result_preview || "",
             elapsed: ev.elapsed_ms, status: ev.status,
@@ -548,8 +558,8 @@ function renderTrace() {
     wrap.classList.remove("hidden");
 }
 
-document.getElementById("aiops-start").addEventListener("click", startAiops);
-document.getElementById("secops-start").addEventListener("click", startSecops);
+document.getElementById("aiops-start").addEventListener("click", () => startAiops());
+document.getElementById("secops-start").addEventListener("click", () => startSecops());
 document.getElementById("secops-stop").addEventListener("click", () => {
     if (secopsAbortController) secopsAbortController.abort();
 });
@@ -628,13 +638,13 @@ function showAiopsReport() {
     document.getElementById("aiops-monitor").classList.add("hidden");
     const rep = document.getElementById("aiops-report");
     rep.classList.remove("hidden");
-    setText("aiops-right-title", "诊断报告");
+    setText("aiops-right-title", "本次手动诊断报告");
 }
 
 function showAiopsMonitor() {
     document.getElementById("aiops-monitor").classList.remove("hidden");
     document.getElementById("aiops-report").classList.add("hidden");
-    setText("aiops-right-title", "📊 诊断监控");
+    setText("aiops-right-title", "本次手动诊断");
 }
 
 // ============================================================
@@ -695,8 +705,8 @@ function setSecopsVerdict(verdict, confidence) {
         el.textContent = verdict;
         el.className = "secops-verdict";
     }
-    if (confEl) {
-        confEl.textContent = (typeof confidence === "number" && confidence > 0)
+    if (confEl && confidence != null) {
+        confEl.textContent = (typeof confidence === "number")
             ? `置信度 ${(confidence * 100).toFixed(0)}%` : "";
     }
 }
@@ -704,10 +714,10 @@ function setSecopsVerdict(verdict, confidence) {
 function handleSecopsEvent(ev) {
     const t = ev.type;
     const d = ev.data || {};
-    console.log("[SecOps SSE]", t, d);
     const statusEl = document.getElementById("secops-status");
 
     if (t === "start") {
+        lastSecopsSessionId = d.session_id || "";
         statusEl.textContent = "域分类中…";
     } else if (t === "domain_classified") {
         const isSec = d.domain === "security";
@@ -740,10 +750,10 @@ function handleSecopsEvent(ev) {
         statusEl.textContent = "审计中…";
         secopsStage("critic", "active");
         setSecopsVerdict(d.verdict, d.confidence);
-        secopsFinding(`<span class="f-tag tag-analyst">Analyst</span> 判定 <b>${VERDICT_LABEL[d.verdict]?.text || d.verdict || "?"}</b> · 置信度 ${typeof d.confidence === "number" ? (d.confidence * 100).toFixed(0) + "%" : "—"} <span class="t-dim">${escapeHtml((d.assessment || "").slice(0, 120))}…</span>`);
+        secopsFinding(`<span class="f-tag tag-analyst">Analyst</span> 判定 <b>${escapeHtml(VERDICT_LABEL[d.verdict]?.text || d.verdict || "?")}</b> · 置信度 ${typeof d.confidence === "number" ? (d.confidence * 100).toFixed(0) + "%" : "—"} <span class="t-dim">${escapeHtml((d.assessment || "").slice(0, 120))}…</span>`);
     } else if (t === "critic") {
-        secopsStage("critic", d.stage === "critic_rejected" ? "active" : "done");
-        if (d.stage === "critic_rejected") {
+        secopsStage("critic", ev.stage === "critic_rejected" ? "active" : "done");
+        if (ev.stage === "critic_rejected") {
             secopsFinding(`<span class="f-tag tag-critic">Critic</span> <b>驳回</b>: 证据与结论不匹配, 要求重研判 <span class="t-dim">${escapeHtml(d.feedback || "")}</span>`);
             secopsStage("analyst", "active");
         } else {
@@ -753,20 +763,21 @@ function handleSecopsEvent(ev) {
         }
     } else if (t === "report") {
         secopsStage("reporter", "done");
-        statusEl.textContent = "完成 ✓";
+        statusEl.textContent = "报告已生成，等待确认";
         const repEl = document.getElementById("secops-report");
         repEl.classList.remove("hidden");
         // 剥掉后端追加的两个纯文字段 (攻击链/漏洞解读), 用结构化字段渲染可视化卡片, 避免重复
         repEl.innerHTML = renderMarkdown(stripSecopsVizSections(d.report || ""));
         renderSecopsAttackChain(d.attack_chain);
         renderSecopsVulnExplains(d.vuln_explains);
-        document.getElementById("secops-disposition").classList.remove("hidden");
-        if (d.verdict) setSecopsVerdict(d.verdict);
+        if (d.verdict) setSecopsVerdict(d.verdict, d.confidence);
         const modeEl = document.getElementById("secops-mode");
         if (modeEl && d.response_mode) {
             modeEl.textContent = MODE_LABEL[d.response_mode] || d.response_mode;
             modeEl.className = `secops-mode m-${d.response_mode}`;
         }
+    } else if (t === "action_request") {
+        secopsFinding(`<span class="f-tag tag-domain">运维建议，未执行</span> ${escapeHtml(d.plan || "")}`);
     } else if (t === "followup_guidance") {
         const gEl = document.getElementById("secops-guidance");
         const gBody = document.getElementById("secops-guidance-body");
@@ -775,8 +786,15 @@ function handleSecopsEvent(ev) {
             gEl.classList.remove("hidden");
         }
     } else if (t === "complete") {
-        statusEl.textContent = "完成 ✓";
-        if (d.verdict) setSecopsVerdict(d.verdict);
+        const hasReport = Boolean(document.getElementById("secops-report").textContent.trim());
+        if (!hasReport) throw new Error("未收到有效研判报告");
+        if (d.outcome) {
+            statusEl.textContent = d.outcome === "waiting_approval" ? "运维建议待核查，未执行" : "已转运维诊断";
+            return;
+        }
+        statusEl.textContent = d.has_guidance ? "待补充证据" : "研判完成";
+        if (lastSecopsSessionId) document.getElementById("secops-disposition").classList.remove("hidden");
+        if (d.verdict) setSecopsVerdict(d.verdict, d.confidence);
         // 对话会话: 打开研判对话区
         if (d.dialogue_session_id) {
             currentDialogueId = d.dialogue_session_id;
@@ -794,9 +812,6 @@ function handleSecopsEvent(ev) {
             const el = document.querySelector(`#secops-pipeline .secops-stage[data-stage="${s}"]`);
             if (el && !el.classList.contains("st-done")) el.classList.add("st-skip");
         });
-    } else if (t === "error") {
-        statusEl.textContent = "失败 ✗";
-        secopsFinding(`<span class="f-tag tag-error">错误</span> ${escapeHtml(ev.message || "")}`);
     }
 
     // MITRE chips (analyst/report 数据里可能带)
@@ -897,6 +912,7 @@ function renderSecopsVulnExplains(explains) {
 // SecOps 研判对话 (多轮)
 // ============================================================
 let currentDialogueId = null;
+let historyRequest = 0;
 
 function appendDialogueMsg(role, content, extra = "") {
     const msgs = document.getElementById("secops-dlg-messages");
@@ -917,27 +933,28 @@ async function sendDialogueMsg() {
     const statusEl = document.getElementById("secops-dlg-status");
     statusEl.textContent = "研判中…";
 
+    const sid = currentDialogueId;
     try {
-        const resp = await fetch(`${API}/secops/dialogue/${currentDialogueId}`, {
+        const resp = await fetch(`${API}/secops/dialogue/${encodeURIComponent(sid)}`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ message: text }),
         });
         const data = await resp.json();
+        if (sid !== currentDialogueId) return;
         if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
         const badge = data.verdict_changed
-            ? `<div class="dlg-verdict-changed">判定更新: ${VERDICT_LABEL[data.verdict]?.text || data.verdict} · 置信度 ${(data.confidence * 100).toFixed(0)}%</div>`
+            ? `<div class="dlg-verdict-changed">判定更新: ${escapeHtml(VERDICT_LABEL[data.verdict]?.text || data.verdict)} · 置信度 ${(data.confidence * 100).toFixed(0)}%</div>`
             : "";
         const ev = (data.evidence_used || []).length
             ? `<div class="dlg-evidence">引用证据: ${data.evidence_used.map(escapeHtml).join(" · ")}</div>` : "";
         const next = (data.next_steps || []).length && data.needs_more_evidence
             ? `<div class="dlg-next">下一步: ${data.next_steps.map(escapeHtml).join("；")}</div>` : "";
         appendDialogueMsg("assistant", data.reply, badge + ev + next);
-        if (data.verdict_changed) {
-            setSecopsVerdict(data.verdict, data.confidence);
-        }
-        statusEl.textContent = "就绪";
+        if (!data.llm_failed) setSecopsVerdict(data.verdict, data.confidence);
+        statusEl.textContent = data.llm_failed ? "已收录，研判不可用" : "就绪";
     } catch (e) {
+        if (sid !== currentDialogueId) return;
         appendDialogueMsg("assistant", `发送失败: ${e.message}`);
         statusEl.textContent = "失败";
     }
@@ -946,15 +963,19 @@ async function sendDialogueMsg() {
 async function closeDialogueSession() {
     if (!currentDialogueId) return;
     if (!confirm("结束对话并把补充证据与最终判定沉淀为研判经验?")) return;
+    const sid = currentDialogueId;
     try {
-        const resp = await fetch(`${API}/secops/dialogue/${currentDialogueId}/close`, { method: "POST" });
+        const resp = await fetch(`${API}/secops/dialogue/${encodeURIComponent(sid)}/close`, { method: "POST" });
         const data = await resp.json();
+        if (sid !== currentDialogueId) return;
+        if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
         const msg = data.consolidated
             ? "已沉淀为研判经验, 同类告警下次研判将自动参考。"
             : `未沉淀 (${data.reason || "无补充证据"})。`;
         appendDialogueMsg("assistant", `会话结束。${msg}`);
         loadSecopsHistory();
     } catch (e) {
+        if (sid !== currentDialogueId) return;
         appendDialogueMsg("assistant", `结束失败: ${e.message}`);
     }
 }
@@ -965,7 +986,8 @@ async function loadSecopsHistory() {
     try {
         const resp = await fetch(`${API}/secops/dialogue?limit=20`);
         const data = await resp.json();
-        const items = data.items || [];
+        if (!resp.ok || !Array.isArray(data.items)) throw new Error("暂时无法查询历史，请重试");
+        const items = data.items;
         if (!items.length) {
             list.innerHTML = '<span class="placeholder">暂无历史会话</span>';
             return;
@@ -992,20 +1014,32 @@ async function loadSecopsHistory() {
 }
 
 async function openHistoryDialogue(sid) {
+    if (secopsAbortController) return alert("请先等待当前研判结束，或停止研判");
+    const request = ++historyRequest;
     try {
-        const resp = await fetch(`${API}/secops/dialogue/${sid}`);
+        const resp = await fetch(`${API}/secops/dialogue/${encodeURIComponent(sid)}`);
         const data = await resp.json();
+        if (request !== historyRequest) return;
         if (!resp.ok) throw new Error(data.detail || "load failed");
+        switchSecopsMode("single");
+        resetSecopsResult();
         currentDialogueId = sid;
+        setText("secops-status", "历史研判");
+        if (data.report) {
+            const report = document.getElementById("secops-report");
+            report.innerHTML = renderMarkdown(data.report);
+            report.classList.remove("hidden");
+        }
+        renderSecopsIocs(data.iocs || {});
         document.getElementById("secops-dialogue-wrap").classList.remove("hidden");
         const msgs = document.getElementById("secops-dlg-messages");
         msgs.innerHTML = "";
         appendDialogueMsg("assistant", `历史会话恢复。原判定: ${VERDICT_LABEL[data.verdict]?.text || data.verdict}\n告警: ${data.alert_text?.slice(0, 200)}`);
         (data.turns || []).forEach((t) => appendDialogueMsg(t.role, t.content));
-        setSecopsVerdict(data.verdict);
+        setSecopsVerdict(data.verdict, data.confidence ?? "");
         document.getElementById("secops-dialogue-wrap").scrollIntoView({ behavior: "smooth" });
     } catch (e) {
-        alert(`打开会话失败: ${e.message}`);
+        if (request === historyRequest) alert(`打开会话失败: ${e.message}`);
     }
 }
 
@@ -1026,67 +1060,29 @@ async function handleDialogueImage(file) {
     const statusEl = document.getElementById("secops-dlg-status");
     statusEl.textContent = "图片转写中…";
     appendDialogueMsg("user", `📷 [上传取证截图: ${file.name}]`);
+    const sid = currentDialogueId;
     try {
         const b64 = await fileToB64(file);
+        if (sid !== currentDialogueId) return;
         const note = document.getElementById("secops-dlg-input").value.trim();
-        const resp = await fetch(`${API}/secops/dialogue/${currentDialogueId}/image`, {
+        const resp = await fetch(`${API}/secops/dialogue/${encodeURIComponent(sid)}/image`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ image_b64: b64, mime: file.type || "image/png", note, message: "" }),
         });
         const data = await resp.json();
+        if (sid !== currentDialogueId) return;
         if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
         const badge = data.verdict_changed
-            ? `<div class="dlg-verdict-changed">判定更新: ${VERDICT_LABEL[data.verdict]?.text || data.verdict} · 置信度 ${(data.confidence * 100).toFixed(0)}%</div>` : "";
+            ? `<div class="dlg-verdict-changed">判定更新: ${escapeHtml(VERDICT_LABEL[data.verdict]?.text || data.verdict)} · 置信度 ${(data.confidence * 100).toFixed(0)}%</div>` : "";
         appendDialogueMsg("assistant",
             `图片证据已提取并完成研判:\n${(data.extraction || "").slice(0, 300)}…`, badge);
-        if (data.verdict_changed) setSecopsVerdict(data.verdict, data.confidence);
-        statusEl.textContent = "就绪";
+        if (!data.llm_failed) setSecopsVerdict(data.verdict, data.confidence);
+        statusEl.textContent = data.llm_failed ? "已收录，研判不可用" : "就绪";
     } catch (e) {
+        if (sid !== currentDialogueId) return;
         appendDialogueMsg("assistant", `图片处理失败: ${e.message}`);
         statusEl.textContent = "失败";
-    }
-}
-
-async function handleTriageImage(file) {
-    const statusEl = document.getElementById("secops-status");
-    const query = document.getElementById("secops-query").value.trim() || "安全设备截图告警, 请研判";
-    statusEl.textContent = "图片转写中…";
-    try {
-        const b64 = await fileToB64(file);
-        // 图片转写后走标准 SSE 研判 (consumeSSE 复用)
-        const resp = await fetch(`${API}/secops/triage/image`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ image_b64: b64, mime: file.type || "image/png", note: "", message: query }),
-        });
-        if (!resp.ok) {
-            const data = await resp.json().catch(() => ({}));
-            throw new Error(data.detail || `HTTP ${resp.status}`);
-        }
-        // 复用现有 SSE 处理管线
-        secopsAbortController = new AbortController();
-        const reader = resp.body.getReader();
-        const decoder = new TextDecoder();
-        let buf = "";
-        while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            buf += decoder.decode(value, { stream: true });
-            let idx;
-            while ((idx = buf.indexOf("\n\n")) >= 0) {
-                const chunk = buf.slice(0, idx);
-                buf = buf.slice(idx + 2);
-                const line = chunk.split("\n").find((l) => l.startsWith("data: "));
-                if (line) {
-                    try { handleSecopsEvent(JSON.parse(line.slice(6))); } catch (e) { /* 忽略坏行 */ }
-                }
-            }
-        }
-        secopsAbortController = null;
-    } catch (e) {
-        statusEl.textContent = "失败 ✗";
-        alert(`图片研判失败: ${e.message}`);
     }
 }
 
@@ -1097,19 +1093,22 @@ document.getElementById("secops-dlg-img-input").addEventListener("change", (e) =
 });
 document.getElementById("secops-img-input").addEventListener("change", (e) => {
     const f = e.target.files[0];
-    if (f) handleTriageImage(f);
+    if (f) startSecops(f);
     e.target.value = "";
 });
 
-async function startSecops() {
-    const query = document.getElementById("secops-query").value.trim();
-    if (!query) return alert("请输入安全告警内容");
-    if (secopsAbortController) return;
-
-    const statusEl = document.getElementById("secops-status");
+function resetSecopsResult() {
+    historyRequest++;
+    document.getElementById("secops-dlg-input").value = "";
+    setText("secops-dlg-status", "就绪");
     const findingsEl = document.getElementById("secops-findings");
     const repEl = document.getElementById("secops-report");
-    // UI reset
+    lastSecopsSessionId = "";
+    currentDialogueId = null;
+    setText("secops-disp-result", "");
+    for (const id of ["secops-dialogue-wrap", "secops-guidance", "secops-disposition"]) {
+        document.getElementById(id).classList.add("hidden");
+    }
     findingsEl.innerHTML = "";
     repEl.innerHTML = "";
     repEl.classList.add("hidden");
@@ -1123,7 +1122,6 @@ async function startSecops() {
         }
     });
     document.querySelectorAll("#secops-pipeline .secops-stage").forEach((el) => el.classList.remove("st-active", "st-done", "st-skip"));
-    secopsStage("triage", "active");
     setSecopsVerdict("", 0);
     document.getElementById("secops-verdict").textContent = "—";
     document.getElementById("secops-verdict").className = "secops-verdict";
@@ -1132,23 +1130,34 @@ async function startSecops() {
     document.getElementById("secops-mode").className = "secops-mode";
     document.getElementById("secops-mitre").innerHTML = "";
     document.getElementById("secops-iocs").innerHTML = "";
-    statusEl.textContent = "研判启动…";
+}
+
+async function startSecops(file) {
+    const query = document.getElementById("secops-query").value.trim();
+    if (!file && !query) return alert("请输入安全告警内容");
+    if (secopsAbortController) return;
+
+    const statusEl = document.getElementById("secops-status");
+    resetSecopsResult();
+    secopsStage("triage", "active");
+    statusEl.textContent = file ? "图片转写中…" : "研判启动…";
+    document.getElementById("secops-img-input").disabled = true;
 
     document.getElementById("secops-start").disabled = true;
     document.getElementById("secops-stop").disabled = false;
 
     secopsAbortController = new AbortController();
-    const sessionId = `secops-web-${Date.now()}`;
-    lastSecopsSessionId = sessionId;
     try {
-        const resp = await fetch(`${API}/secops/triage`, {
+        const payload = file
+            ? { image_b64: await fileToB64(file), mime: file.type || "image/png", message: query }
+            : { session_id: newSessionId("secops-web"), query };
+        const resp = await fetch(API + "/secops/triage" + (file ? "/image" : ""), {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ session_id: sessionId, query }),
+            body: JSON.stringify(payload),
             signal: secopsAbortController.signal,
         });
         await consumeSSE(resp, handleSecopsEvent);
-        if (statusEl.textContent !== "完成 ✓") statusEl.textContent = "完成 ✓";
     } catch (e) {
         if (e.name === "AbortError") {
             statusEl.textContent = "已停止";
@@ -1157,52 +1166,74 @@ async function startSecops() {
             secopsFinding(`<span class="f-tag tag-error">错误</span> ${escapeHtml(e.message)}`);
         }
     } finally {
+        document.getElementById("secops-img-input").disabled = false;
         document.getElementById("secops-start").disabled = false;
         document.getElementById("secops-stop").disabled = true;
         secopsAbortController = null;
     }
 }
 
-async function startAiops() {
-    const query = document.getElementById("aiops-query").value.trim();
-    if (!query) return alert("请输入告警内容");
-
-    // UI reset
+async function startAiops(approved) {
+    if (aiopsAbortController) return;
+    const resume = typeof approved === "boolean";
+    const query = resume ? "" : document.getElementById("aiops-query").value.trim();
+    if (!resume && !query) return alert("请输入告警内容");
     const planEl = document.getElementById("aiops-plan");
     const stepsEl = document.getElementById("aiops-steps");
     const reportEl = document.getElementById("aiops-report");
     const statusEl = document.getElementById("aiops-status");
-    planEl.innerHTML = '<span class="placeholder">等待 Planner…</span>';
-    stepsEl.innerHTML = "";
-    reportEl.innerHTML = "";
-    showAiopsMonitor();
-    aiopsMonitor.reset();
-    aiopsTrace.reset();
-    document.getElementById("aiops-trace").classList.add("hidden");
-    statusEl.textContent = "Orchestrator 评估中…";
-    clearSkillHighlight();
 
+    if (resume) {
+        if (!currentSessionId || !reportEl.querySelector(".hitl-actions button:enabled")) return;
+        reportEl.querySelectorAll(".hitl-actions button").forEach(b => b.disabled = true);
+    } else {
+        currentSessionId = newSessionId("web");
+        currentReport = "";
+        planEl.innerHTML = '<span class="placeholder">等待诊断计划</span>';
+        stepsEl.replaceChildren();
+        reportEl.replaceChildren();
+        showAiopsMonitor();
+        aiopsMonitor.reset();
+        aiopsTrace.reset();
+        document.getElementById("aiops-trace").classList.add("hidden");
+        clearSkillHighlight();
+    }
+    statusEl.textContent = resume ? "提交审批选择中" : "正在分析告警";
     document.getElementById("aiops-start").disabled = true;
     document.getElementById("aiops-stop").disabled = false;
 
     aiopsAbortController = new AbortController();
-    currentSessionId = `web-${Date.now()}`;
     try {
         const resp = await fetch(`${API}/aiops/diagnose`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ session_id: currentSessionId, query }),
+            body: JSON.stringify({ session_id: currentSessionId, query, resume_action: resume, action_approved: approved }),
             signal: aiopsAbortController.signal,
         });
-        await consumeSSE(resp, (ev) => handleAiopsEvent(ev, planEl, stepsEl, reportEl, statusEl));
-        statusEl.textContent = "完成 ✓";
+        let gotReport = false;
+        await consumeSSE(resp, ev => {
+            if (resume && ev.type === "start") return;
+            if (ev.type === "report") {
+                if (!ev.data?.report?.trim()) throw new Error("报告为空，请人工核查");
+                gotReport = true;
+            }
+            if (ev.type === "complete" && !gotReport) throw new Error("本次未收到报告，请核对原记录");
+            if (resume && ev.type === "complete" && !["simulated", "declined", "skipped"].includes(ev.data?.outcome)) {
+                throw new Error("未收到审批结果，请核对原报告");
+            }
+            handleAiopsEvent(ev, planEl, stepsEl, reportEl, statusEl);
+        });
+        if (!resume) reportEl.querySelectorAll(".hitl-actions button").forEach(b => b.disabled = false);
     } catch (e) {
         if (e.name === "AbortError") {
-            statusEl.textContent = "已停止";
+            statusEl.textContent = resume ? "已停止等待，审批结果未确认" : "已停止";
         } else {
-            statusEl.textContent = "失败 ✗";
+            statusEl.textContent = resume ? "审批失败，结果未确认" : "诊断失败";
             showAiopsReport();
-            reportEl.innerHTML = `<p class="text-red-500">错误: ${e.message}</p>`;
+            const warning = document.createElement("p");
+            warning.className = "text-red-500";
+            warning.textContent = e.message;
+            reportEl.appendChild(warning);
         }
     } finally {
         document.getElementById("aiops-start").disabled = false;
@@ -1215,10 +1246,6 @@ async function startAiops() {
 function handleAiopsEvent(ev, planEl, stepsEl, reportEl, statusEl) {
     const t = ev.type;
     const d = ev.data || {};
-    // 诊断: 把所有 SSE 事件类型打到控制台, 方便排查监控为什么是 0
-    if (t !== "transition") {
-        console.log("[AIOps SSE]", t, d);
-    }
 
     if (t === "start") {
         statusEl.textContent = "Orchestrator 评估中…";
@@ -1333,7 +1360,7 @@ function handleAiopsEvent(ev, planEl, stepsEl, reportEl, statusEl) {
     } else if (t === "tool_call") {
         // 监控面板: 工具调用累计 + 流水列表
         aiopsMonitor.toolCount += 1;
-        const ok = d.success !== false && d.status !== "failed"; // 后端 ok=true / success=true 都算成功
+        const ok = d.success !== false && (!d.status || d.status === "ok");
         if (!ok) aiopsMonitor.toolFail += 1;
         aiopsTrace.addTool(d);
         setText("mon-tools", String(aiopsMonitor.toolCount));
@@ -1343,7 +1370,6 @@ function handleAiopsEvent(ev, planEl, stepsEl, reportEl, statusEl) {
             // 首次清掉占位
             if (feed.querySelector(".italic")) feed.innerHTML = "";
             const row = document.createElement("div");
-            const ok = d.success !== false;
             const statusIcon = ok ? "✓" : "✗";
             const elapsed = d.elapsed_ms != null ? `${d.elapsed_ms}ms` : "";
             row.className = "tool-row";
@@ -1392,7 +1418,8 @@ function handleAiopsEvent(ev, planEl, stepsEl, reportEl, statusEl) {
         stepsEl.scrollLeft = stepsEl.scrollWidth;  // 横向轨道: 跟随最新
     } else if (t === "report") {
         showAiopsReport();
-        reportEl.innerHTML = renderMarkdown(d.report || "");
+        currentReport = (d.report || "").trim();
+        reportEl.innerHTML = renderMarkdown(currentReport);
         statusEl.textContent = "报告已生成";
         setText("mon-stream-hint", "已完成");
         renderTrace();
@@ -1409,84 +1436,61 @@ function handleAiopsEvent(ev, planEl, stepsEl, reportEl, statusEl) {
         hintDiv.querySelector(".cdh-go").addEventListener("click", () => {
             // 预填 SecOps 输入框并切换 tab (不自动发起研判, 由分析师确认)
             const ta = document.getElementById("secops-query");
-            if (ta) ta.value = `[来自运维诊断移交] ${escapeHtml((d.report || "").slice(0, 600))}`;
-            document.querySelector('[data-tab="secops"]')?.click();
-            const tabBtn = [...document.querySelectorAll("button")].find((b) => /安全研判/.test(b.textContent));
-            if (tabBtn) tabBtn.click();
+            if (!ta) return;
+            if (ta.dataset.edited && ta.value.trim() && !confirm("替换已输入的安全研判内容？")) return;
+            ta.value = "[来自运维诊断移交] " + currentReport.slice(0, 600);
+            ta.dataset.edited = "true";
+            switchSecopsMode("single");
+            document.querySelector('[data-tab="secops"]').click();
+            ta.focus();
         });
     } else if (t === "action_request") {
-        showAiopsReport();
-        const planText = d.plan || "";
-        reportEl.innerHTML += `
-            <div class="hitl-block">
-                <h3 class="hitl-title">
-                    <span class="animate-pulse">⚠</span> 提议的自愈修复方案
-                </h3>
-                <div class="hitl-plan">${escapeHtml(planText)}</div>
-                <div class="hitl-actions">
-                    <button onclick="window.resumeAiops(true)" class="btn-approve">✓ 授权并执行修复</button>
-                    <button onclick="window.resumeAiops(false)" class="btn-deny">✗ 拒绝执行</button>
-                </div>
-            </div>
-        `;
-        statusEl.textContent = "等待人工授权…";
+        if (!d.plan?.trim()) throw new Error("处置建议为空，请人工核查");
+        const block = document.createElement("div");
+        block.className = "hitl-block";
+        block.innerHTML = `
+            <h3 class="hitl-title">处置建议 · 仅供模拟</h3>
+            <p>选择模拟不会操作主机，也不能验证故障已恢复。</p>
+            <div class="hitl-plan"></div>
+            <div class="hitl-actions">
+                <button class="btn-approve" disabled>模拟执行</button>
+                <button class="btn-deny" disabled>拒绝方案</button>
+            </div>`;
+        block.querySelector(".hitl-plan").textContent = d.plan;
+        block.querySelector(".btn-approve").onclick = () => startAiops(true);
+        block.querySelector(".btn-deny").onclick = () => startAiops(false);
+        reportEl.appendChild(block);
+        statusEl.textContent = "正在确认审批状态";
     } else if (t === "complete") {
-        statusEl.textContent = "完成 ✓";
-    } else if (t === "error") {
-        showAiopsReport();
-        reportEl.innerHTML = `<p class="text-red-500">错误: ${escapeHtml(ev.message)}</p>`;
-        statusEl.textContent = "失败 ✗";
+        const pending = reportEl.querySelector(".hitl-block");
+        if (d.outcome && Boolean(pending) !== (d.outcome === "waiting_approval")) {
+            throw new Error("审批状态与建议不一致，请人工核查");
+        }
+        const labels = {
+            simulated: "模拟完成，未修改主机", declined: "已拒绝，未执行",
+            skipped: "已跳过，未执行", precheck_stopped: "本机连接被拒绝，预检结束",
+            waiting_approval: "待人工审批 · 仅模拟",
+        };
+        statusEl.textContent = labels[d.outcome] || (pending ? labels.waiting_approval : "诊断完成");
+        const follow = document.createElement("button");
+        follow.className = "btn-ghost";
+        follow.textContent = "在聊天中追问";
+        follow.onclick = () => {
+            if (chatSend.disabled) return alert("请等当前回答结束后再切换对话");
+            if (chatSessionId !== currentSessionId) {
+                chatSessionId = currentSessionId;
+                appendChatMsg("assistant", "已切换到这次诊断。若未启用会话缓存，请粘贴相关报告片段。");
+            }
+            document.querySelector('[data-tab="chat"]').click();
+            chatInput.focus();
+        };
+        reportEl.appendChild(follow);
     }
 }
 
-async function resumeAiops(approved) {
-    if (!currentSessionId) return;
-
-    const reportEl = document.getElementById("aiops-report");
-    const statusEl = document.getElementById("aiops-status");
-
-    // Disable buttons
-    const btns = reportEl.querySelectorAll("button");
-    btns.forEach(b => {
-        b.disabled = true;
-        b.classList.add("opacity-50", "cursor-not-allowed");
-    });
-
-    statusEl.textContent = approved ? "授权通过，执行中..." : "已拒绝修复，结束流程...";
-    document.getElementById("aiops-stop").disabled = false;
-    aiopsAbortController = new AbortController();
-
-    try {
-        const resp = await fetch(`${API}/aiops/diagnose`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-                session_id: currentSessionId,
-                query: "", // Not needed for resume
-                resume_action: true,
-                action_approved: approved
-            }),
-            signal: aiopsAbortController.signal,
-        });
-        await consumeSSE(resp, (ev) => handleAiopsEvent(ev, document.getElementById("aiops-plan"), document.getElementById("aiops-steps"), reportEl, statusEl));
-        if (approved) {
-            statusEl.textContent = "修复执行完毕 ✓";
-        } else {
-            statusEl.textContent = "流程已结束 ✓";
-        }
-    } catch (e) {
-        if (e.name === "AbortError") {
-            statusEl.textContent = "已停止";
-        } else {
-            statusEl.textContent = "执行失败 ✗";
-            reportEl.innerHTML += `<p class="text-red-500 mt-2">恢复执行失败: ${e.message}</p>`;
-        }
-    } finally {
-        document.getElementById("aiops-stop").disabled = true;
-        aiopsAbortController = null;
-    }
-}
-window.resumeAiops = resumeAiops;
+document.getElementById("secops-query").addEventListener("input", e => {
+    e.target.dataset.edited = "true";
+});
 
 // ============================================================
 // RAG Chat
@@ -1528,15 +1532,17 @@ if (chatMcpToggle) {
 
 chatSend.addEventListener("click", sendChat);
 chatInput.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && !e.shiftKey) {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
         e.preventDefault();
         sendChat();
     }
 });
 
+let chatSessionId = newSessionId("chat");
+
 async function sendChat() {
     const question = chatInput.value.trim();
-    if (!question) return;
+    if (!question || chatSend.disabled) return;
     chatInput.value = "";
 
     appendChatMsg("user", question);
@@ -1552,7 +1558,7 @@ async function sendChat() {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
-                session_id: "web-chat",
+                session_id: chatSessionId,
                 question,
                 top_k: 3,
                 web_search: chatWebEnabled,
@@ -1588,24 +1594,18 @@ async function sendChat() {
                 assistantBubble.innerHTML = renderMarkdown(buf);
                 const container = document.getElementById("chat-messages");
                 container.scrollTop = container.scrollHeight;
-            } else if (ev.type === "error") {
-                finalizeChatProgress(progressBox, true);
-                assistantBubble.parentElement.style.display = "";
-                assistantBubble.innerHTML = `<span class="text-red-500">错误: ${escapeHtml(ev.message)}</span>`;
             }
-        });
-        if (!tokenStarted) {
-            // 没拿到任何 token, 清理占位气泡
-            assistantBubble.parentElement.remove();
-        }
-        if (!thinkingStarted) {
-            thinkingBubble.wrap.remove();
-        }
+        }, "end");
+        if (!tokenStarted) throw new Error("没有收到回答，请稍后重试");
     } catch (e) {
         finalizeChatProgress(progressBox, true);
         assistantBubble.parentElement.style.display = "";
-        assistantBubble.innerHTML = `<span class="text-red-500">网络错误: ${e.message}</span>`;
+        const warning = document.createElement("p");
+        warning.className = "text-red-500";
+        warning.textContent = "回复未完成，" + e.message;
+        assistantBubble.appendChild(warning);
     } finally {
+        if (!thinkingBubble.content.textContent) thinkingBubble.wrap.remove();
         chatSend.disabled = false;
         chatInput.focus();
     }
@@ -1671,6 +1671,7 @@ function appendChatProgress() {
 
 function appendChatProgressRow(box, ev) {
     if (!box) return;
+    if (ev.data?.degraded || ev.stage?.endsWith("_degraded")) box.dataset.degraded = "true";
     const rows = box.querySelector(".rag-progress-rows");
     const icon = iconForRagStage(ev.stage);
     const elapsed = Number.isFinite(ev.elapsed_ms) && ev.elapsed_ms > 0
@@ -1798,9 +1799,9 @@ function finalizeChatProgress(box, failed = false) {
     if (!box) return;
     const head = box.querySelector(".rag-progress-head");
     if (head) {
-        head.innerHTML = failed
-            ? `<span class="text-red-500">✗ 检索流程中断</span>`
-            : `<span class="text-emerald-600">✓ 检索流程完成</span>`;
+        if (failed) head.textContent = "回答中断，请核对已有内容";
+        else if (box.dataset.degraded) head.textContent = "部分检索服务不可用，请核对回答依据";
+        else head.textContent = "✓ 检索流程完成";
     }
 }
 
@@ -1887,7 +1888,10 @@ async function loadDocs() {
     try {
         const r = await fetch(`${API}/documents`);
         const data = await r.json();
-        const docs = data?.data?.documents || [];
+        if (!r.ok || data?.code !== "SUCCESS" || !Array.isArray(data.data?.documents)) {
+            throw new Error(data?.message || "知识库暂不可用，请稍后重试");
+        }
+        const docs = data.data.documents;
         if (docs.length === 0) {
             listEl.innerHTML = '<span class="placeholder">暂无文档, 请先上传</span>';
             return;
@@ -1909,7 +1913,7 @@ async function loadDocs() {
             listEl.appendChild(div);
         });
     } catch (e) {
-        listEl.innerHTML = `<span class="text-red-500">加载失败: ${e.message}</span>`;
+        listEl.innerHTML = `<span class="text-red-500">加载失败，${escapeHtml(e.message)}</span>`;
     }
 }
 
@@ -1944,50 +1948,64 @@ function getKbAdminToken() {
 // ============================================================
 // 工具函数
 // ============================================================
-async function consumeSSE(response, onEvent) {
+async function consumeSSE(response, onEvent, endType = "complete") {
     if (!response.ok) {
-        const text = await response.text().catch(() => "");
-        throw new Error(`HTTP ${response.status}: ${text.slice(0, 200)}`);
+        const info = await response.json().catch(() => null);
+        const hint = typeof info?.detail === "string" ? info.detail : info?.message;
+        throw new Error(hint || "请求失败（HTTP " + response.status + "）");
     }
-    if (!response.body) {
-        throw new Error("浏览器不支持 ReadableStream");
-    }
+    if (!response.body) throw new Error("浏览器不支持流式响应");
 
     const reader = response.body.getReader();
-    const decoder = new TextDecoder("utf-8");
-    let buffer = "";
-
-    // SSE 标准支持 \r\n / \n / \r 三种分隔, 这里全兼容
-    const blockSplit = /\r?\n\r?\n|\n\n/;
-    const lineSplit = /\r?\n/;
-
-    while (true) {
-        const { done, value } = await reader.read();
-        if (done) {
-            // 处理最后剩下的 buffer
-            if (buffer.trim()) parseBlock(buffer);
-            break;
+    const decoder = new TextDecoder();
+    let buffer = "", eventName = "", lastCR = false, finished = false;
+    const lines = [];
+    function dispatch() {
+        if (!lines.length || finished) return;
+        let data;
+        try {
+            data = JSON.parse(lines.join("\n"));
+        } catch {
+            throw new Error("收到不完整的响应，请核对结果后重试");
         }
-        buffer += decoder.decode(value, { stream: true });
-
-        // 切出所有完整的 event block
-        let parts = buffer.split(blockSplit);
-        buffer = parts.pop();  // 最后一段可能不完整, 留到下次
-        for (const block of parts) parseBlock(block);
+        // 邮件将事件名写在 event 字段，其他接口将类型放在 JSON 内。
+        const type = eventName && eventName !== "message" ? eventName : data?.type;
+        if (!type) throw new Error("缺少事件类型");
+        if (type === "error" || type === "corr_error") {
+            throw new Error(data.message || data.data?.message || "处理失败，请稍后重试");
+        }
+        onEvent({ ...data, type });
+        finished = type === endType;
     }
 
-    function parseBlock(block) {
-        for (const line of block.split(lineSplit)) {
-            if (line.startsWith("data:")) {
-                const payload = line.slice(5).trim();
-                if (!payload) continue;
-                try {
-                    onEvent(JSON.parse(payload));
-                } catch (e) {
-                    console.warn("[SSE] JSON parse error:", payload, e);
+    try {
+        while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            let chunk = decoder.decode(value, { stream: true });
+            if (!chunk) continue;
+            // CRLF 可能恰好被拆成两个网络包，只能视为一次换行。
+            if (lastCR && chunk.startsWith("\n")) chunk = chunk.slice(1);
+            lastCR = chunk.endsWith("\r");
+            const parts = (buffer + chunk).split(/\r\n|\r|\n/);
+            buffer = parts.pop();
+            for (const line of parts) {
+                if (!line) {
+                    dispatch();
+                    lines.length = 0;
+                    eventName = "";
+                } else if (line.startsWith("event:")) {
+                    eventName = line.slice(6).trim();
+                } else if (line.startsWith("data:")) {
+                    lines.push(line.slice(5).replace(/^ /, ""));
                 }
             }
         }
+        // 不补发 EOF 前缺少空行的残帧，避免把截断响应当作确认结果。
+        if (!finished) throw new Error("连接中断，未收到结束确认，请核对后重试");
+    } finally {
+        if (!finished) await reader.cancel().catch(() => {});
+        reader.releaseLock();
     }
 }
 

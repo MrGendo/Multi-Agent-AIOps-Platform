@@ -67,8 +67,9 @@ async def test_security_webhook_window_expiry(monkeypatch):
         async def json(self):
             return {"source": "x", "rule": "r", "description": "same", "fingerprint": "fp-old"}
 
-    await wh.security_webhook(_Req(), _BT())
+    first = await wh.security_webhook(_Req(), _BT())
     # 把已见时间拨回窗口外
     wh.security_webhook._seen_fp["fp-old"] = time.time() - wh._DEDUP_WINDOW_SEC - 1
     r = await wh.security_webhook(_Req(), _BT())
     assert r["triggered"], "窗口外同指纹应重新触发"
+    assert first["triggered"] != r["triggered"]

@@ -358,7 +358,6 @@ async def security_webhook(
     payload = normalized
     detected = f"native-{payload.source}" if raw else "generic"
     text = _format_security_alert_as_query(payload)
-    session_id = f"security-{payload.source}-{payload.fingerprint or payload.rule[:24]}"
     logger.info(f"[webhook] 安全告警格式识别: {detected}")
 
     # 幂等去重 (滑动窗口 TTL): 设备侧重发/网络重试很常见, 同指纹在窗口内
@@ -374,7 +373,7 @@ async def security_webhook(
         _seen_fp.pop(k, None)
     if fp in _seen_fp:
         record_alert_deduplicated()
-        logger.info(f"[webhook] 安全告警重复指纹跳过 ({fp[:48]}…, 窗口 {_DEDUP_WINDOW_SEC}s)")
+        logger.info(f"[webhook] 安全告警重复指纹跳过，窗口 {_DEDUP_WINDOW_SEC}s")
         return {
             "status": "accepted",
             "received": 1,
@@ -382,6 +381,8 @@ async def security_webhook(
             "skipped": [f"{payload.rule or 'security_alert'} (dedup)"],
         }
     _seen_fp[fp] = now
+    # 指纹只在去重窗口内复用，窗口外的新研判不能覆盖旧对话或命中旧诊断检查点。
+    session_id = f"security-{uuid4().hex}"
 
     alert_meta = {
         "kind": "security",
@@ -396,8 +397,7 @@ async def security_webhook(
         _run_triage_background, text, session_id, alert_meta
     )
     logger.info(
-        f"[webhook] 安全告警接入 source={payload.source} rule={payload.rule[:60]} "
-        f"session={session_id}"
+        f"[webhook] 安全告警接入 session={session_id}"
     )
     return {
         "status": "accepted",

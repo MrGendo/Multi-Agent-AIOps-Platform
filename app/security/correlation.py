@@ -20,11 +20,11 @@
 from __future__ import annotations
 
 import json
-import random
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional
+from uuid import uuid4
 
 from loguru import logger
 from pydantic import BaseModel, Field
@@ -200,12 +200,12 @@ _sessions: Dict[str, CorrelationSession] = {}
 
 
 def new_cid() -> str:
-    """生成会话 id: corr-<ts>-<rand4>."""
-    return f"corr-{int(time.time())}-{random.randint(1000, 9999)}"
+    """同一秒可发起多次研判，避免短随机尾号碰撞导致两起事件共用一份记录。"""
+    return f"corr-{uuid4().hex}"
 
 
 def create_session(cid: str = "") -> CorrelationSession:
-    """新建关联会话 (无 cid 时服务端生成 corr-<ts>-<rand4>)."""
+    """未指定编号时创建新会话，仍然接受已有编号。"""
     real_cid = cid or new_cid()
     session = CorrelationSession(cid=real_cid, created_at=_now_iso())
     _sessions[real_cid] = session
@@ -553,15 +553,14 @@ async def correlation_turn(cid: str, user_input: str, *, emit: Optional[EmitFn] 
         )
         answer_dict = _normalize_answer(answer, cid)
     except Exception as exc:
-        logger.warning(f"[Correlation] {cid} 研判 LLM 失败 (fail-soft): {exc}")
+        logger.warning(f"[Correlation] 研判失败，异常类型为 {type(exc).__name__}")
         answer_dict = {
             "cid": cid,
             "verdict_estimate": "inconclusive",
             "confidence": 0.0,
-            "summary": f"本轮关联研判服务暂不可用 ({type(exc).__name__}), 你的输入已收录为告警 #{alert_index}, "
-                       "请稍后重发或继续补充告警.",
+            "summary": f"本轮研判暂不可用。第 {alert_index + 1} 条告警已保存，无需重发。",
             "correlation_points": [],
-            "next_hints": ["稍后重试本轮研判", "继续粘贴下一条告警"],
+            "next_hints": ["稍后生成关联报告或继续补充不同的告警"],
             "llm_failed": True,
         }
 
@@ -638,7 +637,7 @@ async def generate_correlation_report(cid: str, *, emit: Optional[EmitFn] = None
         )
         report_dict = _normalize_report(report, cid)
     except Exception as exc:
-        logger.warning(f"[Correlation] {cid} 报告 LLM 失败: {exc}")
+        logger.warning(f"[Correlation] 报告失败，异常类型为 {type(exc).__name__}")
         report_dict = {
             "cid": cid,
             "verdict": "inconclusive",
@@ -653,6 +652,11 @@ async def generate_correlation_report(cid: str, *, emit: Optional[EmitFn] = None
             "llm_failed": True,
         }
 
+    # 失败时仍允许在原会话上补充证据或重试，不能把兜底提示当成最终报告。
+    if report_dict.get("llm_failed"):
+        if emit is not None:
+            await emit("corr_error", {"cid": cid, "message": report_dict["conclusion"]})
+        return report_dict
     session.status = "reported"
     session.report = report_dict
     save_session(session)
