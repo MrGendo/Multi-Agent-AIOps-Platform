@@ -35,11 +35,12 @@ _SERVICE_PORTS: dict[str, int] = {
     "nginx": 80,
 }
 
-# 本机指称词: query 里出现这些词时, 未写 host 的服务默认按本机处理
+# 只接受句首明确归属本机的目标，避免把客户端所在主机当作故障主机。
 _LOCAL_CONTEXT = (
     "本机", "我的电脑", "我电脑", "这台电脑", "这台机器", "我的机器",
     "本地", "localhost", "my computer", "my pc", "this machine",
 )
+_LOCAL_PREFIX_RE = re.compile(rf"^(?:{'|'.join(_LOCAL_CONTEXT)})\s*(?:上的|的)?\s*")
 
 _HOST_PORT_RE = re.compile(r"(?<![a-z0-9.:-])([a-z0-9_.-]+|\[::1\]|::1)[:：](\d+)")
 _REMOTE_RE = re.compile(r"(?:[a-z0-9_-]+\.)+[a-z][a-z0-9_-]*|(?:\d{1,3}\.){3}\d{1,3}")
@@ -62,7 +63,14 @@ class PrecheckVerdict(BaseModel):
 
 def _extract_local_candidates(text: str) -> List[str]:
     """只判断明确属于诊断进程本机的目标，不能把远端告警映射到本机。"""
-    q = (text or "").lower()
+    q = (text or "").strip().lower()
+    prefix = _LOCAL_PREFIX_RE.match(q)
+    target = q[prefix.end():] if prefix else q
+    if not (_HOST_PORT_RE.match(q) or _HOST_PORT_RE.match(target)):
+        # “本机 Redis”明确说明归属。“本机连接 Redis”只说明从哪里发起请求。
+        port_match = _PORT_RE.match(target) or _PORT_ALT_RE.match(target)
+        if not prefix or not (port_match or target.startswith(tuple(_SERVICE_PORTS))):
+            return []
     explicit = _HOST_PORT_RE.findall(q)
     if any(host != "127.0.0.1" for host in _REMOTE_RE.findall(q)):
         return []
@@ -89,8 +97,6 @@ def _extract_local_candidates(text: str) -> List[str]:
             return []
         return list(dict.fromkeys(f"{local[h]}:{int(p)}" for h, p in explicit))
 
-    if not any(word in q for word in _LOCAL_CONTEXT):
-        return []
     # 用户指定非标准端口时不能再用默认端口提前结束诊断。
     raw_ports = _PORT_RE.findall(q) + _PORT_ALT_RE.findall(q)
     if any(len(p) > 5 or not 0 < int(p) <= 65535 for p in raw_ports):

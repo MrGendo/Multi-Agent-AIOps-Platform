@@ -39,6 +39,8 @@ def test_extract_no_target():
 
 def test_extract_local_context_service():
     assert _extract_local_candidates("本机 redis 连接超时") == ["127.0.0.1:6379"]
+    assert _extract_local_candidates(" 我的电脑上的 Redis 超时") == ["127.0.0.1:6379"]
+    assert _extract_local_candidates("本机 localhost:6380 不通") == ["127.0.0.1:6380"]
 
 
 def test_extract_explicit_port():
@@ -158,6 +160,10 @@ async def test_graph_short_circuits_before_experts(monkeypatch):
     "线上 Redis 端口 6379 访问变慢",
     "本机连接 db.example.test 的 MySQL 失败",
     "本机客户端连接 db-01 的 MySQL 超时",
+    "非本机 Redis 连接失败",
+    "本机连接另一台服务器上的 MySQL 失败",
+    "本机访问 Redis 超时",
+    "不是本机的 localhost:3306",
     "本机 Redis 6380 连不上",
     "本机连接云上 Redis 失败",
     "本机 Redis localhost:6379 和 6380 都不可用",
