@@ -12,8 +12,9 @@ import json
 from pathlib import Path
 from urllib.parse import urlparse
 from typing import AsyncIterator
+from uuid import uuid4
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 from loguru import logger
 from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
@@ -27,7 +28,9 @@ router = APIRouter(prefix="/secops", tags=["secops"])
 class SecurityTriageRequest(BaseModel):
     """安全告警研判请求."""
 
-    session_id: str = Field(default="default", description="会话 ID")
+    session_id: str = Field(
+        default_factory=lambda: uuid4().hex, pattern=r"^[\w.-]+$", max_length=128, description="会话 ID"
+    )
     query: str = Field(
         default="",
         description="安全告警内容 (攻击描述 / IDS 告警 / 异常行为描述)",
@@ -63,7 +66,11 @@ class SecurityTriageRequest(BaseModel):
     ),
 )
 async def secops_triage(req: SecurityTriageRequest) -> EventSourceResponse:
-    logger.info(f"[secops] session={req.session_id}, q={req.query[:60]}...")
+    if not req.query.strip():
+        raise HTTPException(422, "请输入安全告警内容")
+    if req.session_id.startswith("corr-"):
+        raise HTTPException(422, "corr- 前缀仅供关联研判使用，请为单条研判更换会话编号")
+    logger.info(f"[secops] 研判输入长度={len(req.query)}")
 
     async def event_generator() -> AsyncIterator[dict]:
         try:
@@ -73,14 +80,14 @@ async def secops_triage(req: SecurityTriageRequest) -> EventSourceResponse:
                     "data": json.dumps(sse_event, ensure_ascii=False),
                 }
         except Exception as e:
-            logger.exception(f"[secops] stream 异常: {e}")
+            logger.error(f"[secops] 流异常类型为 {type(e).__name__}")
             yield {
                 "event": "message",
                 "data": json.dumps(
                     {
                         "type": "error",
                         "stage": "stream_failure",
-                        "message": str(e),
+                        "message": "研判中断，请核对已有结果",
                         "data": {"error_type": type(e).__name__},
                     },
                     ensure_ascii=False,
@@ -191,7 +198,6 @@ async def secops_dialogue_image(session_id: str, req: ImageEvidenceRequest) -> J
 async def secops_triage_with_image(req: ImageEvidenceRequest):
     """图片先转写为文字证据, 拼进告警文本走标准研判流 (含五阶段 SSE)."""
     import json as _json
-    import time as _time
 
     from sse_starlette.sse import EventSourceResponse
 
@@ -207,7 +213,7 @@ async def secops_triage_with_image(req: ImageEvidenceRequest):
         f"{req.message or '安全设备截图告警, 请研判'}\n\n"
         f"[截图证据{' — ' + req.note if req.note else ''}]\n{extraction}"
     )
-    session_id = f"img-{int(_time.time())}"
+    session_id = f"img-{uuid4().hex}"
 
     async def event_generator():
         from app.security.service import stream_triage
@@ -229,8 +235,10 @@ from app.security import correlation as corr  # noqa: E402
 class CorrelationRequest(BaseModel):
     """关联研判一轮请求."""
 
-    cid: str = Field(default="", description="会话 id (空则服务端新建 corr-<ts>-<rand4>)")
-    message: str = Field(..., min_length=1, max_length=8000, description="本条告警/观察输入")
+    cid: str = Field(
+        default="", pattern=r"^[\w.-]*$", max_length=128, description="会话编号，留空时生成 corr- 前缀的新编号"
+    )
+    message: str = Field(..., pattern=r"\S", min_length=1, max_length=8000, description="本条告警/观察输入")
     model: str = Field(
         default="",
         description="可选: 覆盖 LLM 模型名 (如 qwen-plus; 空=默认配置). 主要用于主模型限流时的降级验证/运维.",
@@ -252,60 +260,46 @@ class CorrelationRequest(BaseModel):
 )
 async def secops_correlation_turn(req: CorrelationRequest) -> EventSourceResponse:
     started = _time_mod.monotonic()
-    cid = req.cid or ""
 
     async def event_generator() -> AsyncIterator[dict]:
+        # 按产生顺序转发事件。等待模型时阻塞在队列上，避免持续空转占用事件循环。
+        events: asyncio.Queue[dict | None] = asyncio.Queue()
+        cid = req.cid
+        failed = False
         llm_calls = 0
 
         async def emit(event_type: str, data: dict) -> None:
-            nonlocal llm_calls
+            nonlocal cid, failed, llm_calls
+            if not cid and data.get("cid"):
+                cid = data["cid"]
+                events.put_nowait({"type": "corr_cid", "cid": cid})
+            if event_type == "corr_error":
+                failed = True
             if event_type in ("corr_tool_call", "corr_assistant"):
                 llm_calls += 1
-            yield_queue.append({"event": "message", "data": json.dumps(
-                {"type": event_type, **data, "llm_calls": llm_calls,
-                 "elapsed_ms": int((_time_mod.monotonic() - started) * 1000)},
-                ensure_ascii=False)})
-
-        # emit 是 async callable(type, data) — correlation_turn 内部逐事件回调
-        import asyncio
-
-        yield_queue: list = []
-
-        # 新会话: 第一次拿到真实 cid 时先发 corr_cid (前端需要立即持有会话 id)
-        resolved_cid = {"v": ""}
-
-        async def emit_and_track(event_type: str, data: dict) -> None:
-            real_cid = data.get("cid") or ""
-            if real_cid and not resolved_cid["v"]:
-                resolved_cid["v"] = real_cid
-                yield_queue.append({"event": "message", "data": json.dumps(
-                    {"type": "corr_cid", "cid": real_cid}, ensure_ascii=False)})
-            await emit(event_type, data)
+            events.put_nowait({
+                "type": event_type, "cid": cid, **data, "llm_calls": llm_calls,
+                "elapsed_ms": int((_time_mod.monotonic() - started) * 1000),
+            })
 
         async def pump() -> None:
-            await corr.correlation_turn(cid, req.message, emit=emit_and_track, model=req.model)
+            try:
+                result = await corr.correlation_turn(cid, req.message, emit=emit, model=req.model)
+                if not failed:
+                    await emit("complete", {"answer": result})
+            except Exception as exc:
+                logger.warning(f"关联研判失败，异常类型为 {type(exc).__name__}")
+                await emit("corr_error", {"message": "关联研判中断，请核对会话后重试"})
+            finally:
+                events.put_nowait(None)
 
-        task = asyncio.get_event_loop().create_task(pump())
-        while not (task.done() and not yield_queue):
-            while yield_queue:
-                yield yield_queue.pop(0)
-            await asyncio.sleep(0)
-            if task.done() and not yield_queue:
-                break
-        if task.exception() is not None:  # noqa: F821 — task 已完成
-            logger.exception(f"[secops] correlation 流异常: {task.exception()}")
-            yield {"event": "message", "data": json.dumps(
-                {"type": "corr_error", "cid": req.cid,
-                 "message": f"correlation_turn 异常: {task.exception()}"},
-                ensure_ascii=False)}
-        elif task.exception() is None and task.done():
-            # 正常收尾: 透出 complete 事件
-            result = task.result() if not task.cancelled() else None
-            yield {"event": "message", "data": json.dumps(
-                {"type": "complete", "cid": req.cid or (result or {}).get("cid", ""),
-                 "answer": result,
-                 "elapsed_ms": int((_time_mod.monotonic() - started) * 1000)},
-                ensure_ascii=False)}
+        task = asyncio.create_task(pump())
+        try:
+            while (event := await events.get()) is not None:
+                yield {"event": "message", "data": json.dumps(event, ensure_ascii=False)}
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     return EventSourceResponse(event_generator())
 
@@ -360,16 +354,15 @@ async def secops_correlation_report(cid: str, request: Request, req: Correlation
     started = _t.monotonic()
 
     async def event_generator() -> AsyncIterator[dict]:
-        async def emit(event_type: str, data: dict) -> None:
-            pass  # 事件由返回值统一透出 (见下)
-
         report = await corr.generate_correlation_report(cid, emit=None, model=(req.model if req else ""))
-        etype = "corr_error" if report.get("error") else "corr_report"
+        etype = "corr_error" if report.get("error") or report.get("llm_failed") else "corr_report"
         yield {"event": "message", "data": json.dumps(
             {"type": etype, "cid": cid, ("report" if etype == "corr_report" else "message"):
-             (report if etype == "corr_report" else report.get("message", "")),
+             (report if etype == "corr_report" else report.get("message") or report["conclusion"]),
              "elapsed_ms": int((_t.monotonic() - started) * 1000)},
             ensure_ascii=False)}
+        if etype == "corr_error":
+            return
         yield {"event": "message", "data": json.dumps(
             {"type": "complete", "cid": cid,
              "elapsed_ms": int((_t.monotonic() - started) * 1000)},
@@ -416,7 +409,7 @@ def _append_disposition_history(record: dict) -> None:
 )
 async def secops_correlation_disposition(cid: str, req: DispositionRequest) -> JSONResponse:
     """关联会话处置登记 (显式路由, 避免 /{session_id}/disposition 通配匹配不到两段路径)."""
-    return await secops_disposition(cid, req)
+    return _record_disposition(cid, req, correlation=True)
 
 
 @router.post(
@@ -430,6 +423,11 @@ async def secops_correlation_disposition(cid: str, req: DispositionRequest) -> J
     ),
 )
 async def secops_disposition(session_id: str, req: DispositionRequest) -> JSONResponse:
+    # 保留旧入口按前缀分流的行为，显式关联路由也支持历史自定义编号。
+    return _record_disposition(session_id, req, correlation=session_id.startswith("corr-"))
+
+
+def _record_disposition(session_id: str, req: DispositionRequest, *, correlation: bool):
     now_iso = _time_mod.strftime("%Y-%m-%dT%H:%M:%S", _time_mod.localtime())
     record: dict = {
         "kind": "disposition",
@@ -443,8 +441,8 @@ async def secops_disposition(session_id: str, req: DispositionRequest) -> JSONRe
         "finished_at": now_iso,
     }
 
-    # 关联会话: 写回会话文件 (corr- 前缀且会话存在时)
-    if session_id.startswith("corr-"):
+    # 关联处置必须写回存在的会话，不能只有历史记录。
+    if correlation:
         session = corr.get_session(session_id)
         if session is None:
             return JSONResponse(status_code=404, content={
@@ -458,8 +456,8 @@ async def secops_disposition(session_id: str, req: DispositionRequest) -> JSONRe
     try:
         _append_disposition_history(record)
     except Exception as exc:
-        logger.error(f"[secops] 处置登记落盘失败 session={session_id}: {exc}")
-        return JSONResponse(status_code=500, content={"detail": f"处置登记落盘失败: {exc}"})
+        logger.error(f"[secops] 处置登记异常类型为 {type(exc).__name__}")
+        return JSONResponse(status_code=500, content={"detail": "处置历史写入失败，请核对登记状态"})
 
     logger.info(
         f"[secops] 处置登记 session={session_id} action={req.action}"
@@ -591,7 +589,7 @@ async def secops_coverage(window_min: int = 30):
 # 钓鱼邮件分析 (Email Triage)
 # ============================================================
 class EmailTriageRequest(BaseModel):
-    session_id: str = Field(default="email-default", description="会话 ID")
+    session_id: str = Field(default_factory=lambda: f"email-{uuid4().hex}", description="会话 ID")
     raw_email: str = Field(
         default="",
         description="邮件原文 (.eml 源码或粘贴的正文/headers 摘录, 自动识别)",
@@ -809,10 +807,10 @@ async def _run_email_triage_sse(raw_email: str, note: str, session_id: str):
             _email_bg_tasks.add(_task)
             _task.add_done_callback(_email_bg_tasks.discard)
     except Exception as exc:
-        logger.exception(f"[secops] 邮件分析异常 session={session_id}: {exc}")
+        logger.error(f"[secops] 邮件分析异常类型为 {type(exc).__name__}")
         yield await _ev(
             "error", "error",
-            f"邮件分析失败: {type(exc).__name__}: {exc}",
+            "邮件分析失败，请核对邮件格式或稍后重试",
         )
     finally:
         # 客户端断连 (CancelledError 不进上面的 except) 也必须收回沙箱任务 —
@@ -834,6 +832,8 @@ async def _run_email_triage_sse(raw_email: str, note: str, session_id: str):
     ),
 )
 async def secops_email_triage(req: EmailTriageRequest):
+    if not req.raw_email.strip():
+        raise HTTPException(422, "请输入邮件内容")
     return EventSourceResponse(_run_email_triage_sse(req.raw_email, req.note, req.session_id))
 
 
@@ -879,7 +879,7 @@ async def secops_email_triage_image(req: EmailImageRequest):
             }, ensure_ascii=False),
         }
         # 转写文本走同一研判管线
-        async for ev in _run_email_triage_sse(transcript, req.note, f"email-img-{int(_time_mod.time())}"):
+        async for ev in _run_email_triage_sse(transcript, req.note, f"email-img-{uuid4().hex}"):
             yield ev
 
     return EventSourceResponse(_gen())

@@ -126,13 +126,15 @@ async def handle_validation_error(
     request: Request, exc: RequestValidationError
 ) -> JSONResponse:
     """处理 Pydantic 校验失败."""
-    logger.warning(f"参数校验失败: {exc.errors()}")
+    # Pydantic 的 input/ctx 可能包含整段告警或附件，错误响应和日志只保留定位信息。
+    errors = [{key: item[key] for key in ("loc", "type", "msg")} for item in exc.errors()]
+    logger.warning(f"参数校验失败，共 {len(errors)} 项")
     return JSONResponse(
         status_code=422,
         content=ApiResponse.error(
             code="VALIDATION_ERROR",
             message="请求参数校验失败",
-            detail=exc.errors(),
+            detail=errors,
         ).model_dump(),
     )
 

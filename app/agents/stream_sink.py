@@ -51,7 +51,7 @@ _emit_count = 0
 
 
 async def emit(event: Dict[str, Any]) -> None:
-    """把事件推到 aiops_service 的中转队列. 队列不存在或满了, 静默丢弃."""
+    """推送流事件。回答正文需要等待消费，避免队列满时静默截断。"""
     global _miss_count, _emit_count
     from loguru import logger  # 放函数内避免循环 import
 
@@ -70,7 +70,10 @@ async def emit(event: Dict[str, Any]) -> None:
     # 统一在这里从 ContextVar 补 (调用方显式带过 skill 的不被覆盖)
     event.setdefault("skill", _skill_var.get())
     try:
-        q.put_nowait(event)
+        if event.get("type") == "step_token":
+            await q.put(event)
+        else:
+            q.put_nowait(event)
         _emit_count += 1
         if _emit_count <= 3 or _emit_count % 50 == 0:
             logger.info(

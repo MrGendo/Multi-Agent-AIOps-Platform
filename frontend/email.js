@@ -3,8 +3,6 @@
 // 文本入口: POST /secops/email/triage   SSE: start→parsing→analyzing→report→complete
 // 截图入口: POST /secops/email/triage/image 前置 transcribing→transcript 后接同一管线
 //
-// 注意: 邮件接口事件名走 SSE event: 行 (区别于 secops 其他接口的
-// event:message + type 平铺进 data), 因此自带解析器而非复用 consumeSSE。
 // ============================================================
 
 // ---- 展示映射 (与后端 email_triage.py 契约对齐) ----
@@ -66,48 +64,15 @@ function emailReset() {
     document.getElementById("email-phish-type").textContent = "—";
     document.getElementById("email-intent").textContent = "—";
     document.getElementById("email-signal-count").textContent = "—";
+    document.querySelectorAll("#email-pipeline .secops-stage").forEach(el => {
+        el.classList.remove("st-active", "st-done", "st-skip");
+    });
     emailStatus("未开始");
 }
 
-// ---- SSE 解析 (事件名在 event: 行, data: 行是 JSON) ----
-async function consumeEmailSSE(response, onEvent) {
-    if (!response.ok) {
-        const text = await response.text().catch(() => "");
-        throw new Error(`HTTP ${response.status}: ${text.slice(0, 200)}`);
-    }
-    if (!response.body) throw new Error("浏览器不支持 ReadableStream");
-
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder("utf-8");
-    let buf = "";
-    for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buf += decoder.decode(value, { stream: true });
-        // SSE 块以空行分隔
-        let sep;
-        while ((sep = buf.search(/\r?\n\r?\n/)) >= 0) {
-            const block = buf.slice(0, sep);
-            buf = buf.slice(sep).replace(/^\r?\n\r?\n/, "");
-            let etype = "message";
-            let dataLine = "";
-            for (const line of block.split(/\r?\n/)) {
-                if (line.startsWith("event:")) etype = line.slice(6).trim();
-                else if (line.startsWith("data:")) dataLine += line.slice(5).trim();
-            }
-            if (!dataLine) continue;
-            try {
-                onEvent(etype, JSON.parse(dataLine));
-            } catch (e) {
-                console.warn("[EmailSSE] JSON parse error:", dataLine, e);
-            }
-        }
-    }
-}
-
 // ---- SSE 事件渲染 ----
-function handleEmailEvent(etype, d) {
-    console.log("[Email SSE]", etype, d);
+function handleEmailEvent(d) {
+    const etype = d.type;
 
     if (etype === "start") {
         // 截图入口内层管线会再发一次 start — 只推进阶段, 不清场
@@ -120,7 +85,7 @@ function handleEmailEvent(etype, d) {
 
     } else if (etype === "transcript") {
         emailStage("transcribe", "done");
-        emailFinding(`<span class="f-tag tag-scout">转写</span> 完成 (${d.message || ""}) <details class="email-transcript"><summary>查看转写文本</summary><pre>${escapeHtml(d.transcript || "")}</pre></details>`);
+        emailFinding(`<span class="f-tag tag-scout">转写</span> 完成 (${escapeHtml(d.message || "")}) <details class="email-transcript"><summary>查看转写文本</summary><pre>${escapeHtml(d.transcript || "")}</pre></details>`);
 
     } else if (etype === "parsing") {
         // 确定性解析完成: 信号先到先显 (毫秒级代码层验证, 不等 LLM)
@@ -155,9 +120,10 @@ function handleEmailEvent(etype, d) {
         emailStatus("语义研判中…");
 
     } else if (etype === "report") {
+        if (!d.result?.classification) throw new Error("邮件报告缺少判定，请人工核查");
         emailStage("analyze", "done");
         emailStage("report", "done");
-        emailStatus("完成 ✓");
+        emailStatus("报告已生成，等待确认");
         renderEmailVerdict(d.result || {});
         renderEmailReport(d.result || {});
         // 沙箱结论随报告交付 (验证卡数据源; 信号卡已并入 indicators 渲染)
@@ -172,11 +138,11 @@ function handleEmailEvent(etype, d) {
         renderLinkVerdicts(d.link_verdicts || [], "append");
 
     } else if (etype === "complete") {
+        if (document.getElementById("secops-email-report").classList.contains("hidden")) {
+            throw new Error("未收到邮件研判报告，请重试");
+        }
         emailStatus("完成 ✓");
 
-    } else if (etype === "error") {
-        emailStatus("失败 ✗");
-        emailFinding(`<span class="f-tag tag-error">错误</span> ${escapeHtml(d.message || "邮件分析失败")}`);
     }
 }
 
@@ -348,13 +314,13 @@ async function startEmailTriage() {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
-                session_id: `email-web-${Date.now()}`,
+                session_id: newSessionId("email-web"),
                 raw_email: raw,
                 note,
             }),
             signal: emailAbort.signal,
         });
-        await consumeEmailSSE(resp, handleEmailEvent);
+        await consumeSSE(resp, handleEmailEvent);
     } catch (e) {
         if (e.name === "AbortError") emailStatus("已停止");
         else {
@@ -386,7 +352,7 @@ async function startEmailImage(file) {
             body: JSON.stringify({ image_b64: b64, mime: file.type || "image/png", note }),
             signal: emailAbort.signal,
         });
-        await consumeEmailSSE(resp, handleEmailEvent);
+        await consumeSSE(resp, handleEmailEvent);
     } catch (e) {
         if (e.name === "AbortError") emailStatus("已停止");
         else {

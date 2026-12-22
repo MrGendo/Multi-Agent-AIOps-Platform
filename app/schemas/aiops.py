@@ -1,6 +1,7 @@
 """AIOps 多智能体接口的数据模型."""
 
 from typing import Any, Dict, Literal
+from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
@@ -8,14 +9,14 @@ from pydantic import BaseModel, Field
 class DiagnosisRequest(BaseModel):
     """AIOps 诊断请求."""
 
-    session_id: str = Field(default="default", description="会话 ID (也是 thread_id)")
+    session_id: str = Field(default_factory=lambda: uuid4().hex, pattern=r"\S", description="会话 ID (也是 thread_id)")
     query: str = Field(
         default="",
         description="告警内容 / 故障现象 / 运维问题",
         max_length=4000,
     )
-    resume_action: bool = Field(default=False, description="是否是授权并继续执行修复方案的请求")
-    action_approved: bool = Field(default=False, description="如果 resume_action=True，是否同意执行")
+    resume_action: bool = Field(default=False, description="是否恢复待审批的模拟方案")
+    action_approved: bool = Field(default=False, description="如果 resume_action=True，是否同意模拟")
 
     model_config = {
         "json_schema_extra": {
@@ -38,7 +39,8 @@ EventType = Literal[
     "step_complete",   # Executor 完成单步
     "replan",          # Replanner 给出新计划
     "report",          # 生成最终报告
-    "complete",        # 流程结束
+    "action_request",  # 仅等待模拟审批
+    "complete",        # 本轮流结束，需结合 outcome 判断处置状态
     "error",           # 错误
 ]
 

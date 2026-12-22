@@ -76,7 +76,8 @@ class PlanExecuteState(TypedDict, total=False):
     # ===== Remediation & HITL =====
     remediation_plan: str                                  # 提议的自愈修复步骤
     remediation_error: bool                                 # 规划失败不能生成可审批操作
-    remediation_approved: bool                             # 人类是否已授权自愈操作
+    remediation_approved: bool                             # 是否同意模拟方案
+    remediation_outcome: str                               # 模拟、拒绝或跳过
 
 
 # ============================================================

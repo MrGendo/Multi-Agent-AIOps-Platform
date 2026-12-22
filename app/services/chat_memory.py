@@ -34,8 +34,10 @@ def _meta_key(session_id: str) -> str:
     return f"rag:chat:{_session_digest(session_id)}:meta"
 
 
-# AIOps 诊断报告共享缓存 (跨 session, 给 RAG Chat 联网判断用)
-_DIAGNOSIS_REPORTS_KEY = "rag:diagnosis:reports"
+def _reports_key(session_id: str) -> str:
+    return f"rag:chat:{_session_digest(session_id)}:reports"
+
+
 _DIAGNOSIS_REPORTS_MAX = 5
 _DIAGNOSIS_REPORT_MAX_CHARS = 8000
 
@@ -74,11 +76,11 @@ async def _get_redis() -> Any | None:
         client = Redis.from_url(settings.redis_url, decode_responses=True)
         await client.ping()
         _redis_client = client
-        logger.info(f"[chat-memory] Redis 会话记忆已连接: {settings.redis_url}")
+        logger.info("[chat-memory] Redis 会话记忆已连接")
         return _redis_client
     except Exception as e:
         if not _redis_connect_failed_logged:
-            logger.warning(f"[chat-memory] Redis 连接失败, 会话记忆降级关闭: {type(e).__name__}: {e}")
+            logger.warning(f"[chat-memory] Redis 连接失败, 会话记忆降级关闭: {type(e).__name__}")
             _redis_connect_failed_logged = True
         return None
 
@@ -103,7 +105,7 @@ async def get_messages(session_id: str) -> list[dict[str, Any]]:
                 messages.append(item)
         return messages
     except Exception as e:
-        logger.warning(f"[chat-memory] 读取消息失败: {type(e).__name__}: {e}")
+        logger.warning(f"[chat-memory] 读取消息失败: {type(e).__name__}")
         return []
 
 
@@ -148,7 +150,7 @@ async def append_message(
         await client.expire(summary_key, ttl)
         await client.expire(meta_key, ttl)
     except Exception as e:
-        logger.warning(f"[chat-memory] 写入消息失败: {type(e).__name__}: {e}")
+        logger.warning(f"[chat-memory] 写入消息失败: {type(e).__name__}")
 
 
 async def replace_messages(session_id: str, messages: list[dict[str, Any]]) -> None:
@@ -163,7 +165,7 @@ async def replace_messages(session_id: str, messages: list[dict[str, Any]]) -> N
             await client.rpush(key, *rows)
         await client.expire(key, max(60, settings.rag_chat_memory_ttl_sec))
     except Exception as e:
-        logger.warning(f"[chat-memory] 替换消息失败: {type(e).__name__}: {e}")
+        logger.warning(f"[chat-memory] 替换消息失败: {type(e).__name__}")
 
 
 async def get_summary(session_id: str) -> str:
@@ -174,7 +176,7 @@ async def get_summary(session_id: str) -> str:
         value = await client.get(_summary_key(session_id))
         return value or ""
     except Exception as e:
-        logger.warning(f"[chat-memory] 读取摘要失败: {type(e).__name__}: {e}")
+        logger.warning(f"[chat-memory] 读取摘要失败: {type(e).__name__}")
         return ""
 
 
@@ -187,7 +189,7 @@ async def set_summary(session_id: str, summary: str) -> None:
         await client.set(key, summary[: settings.rag_chat_summary_max_chars])
         await client.expire(key, max(60, settings.rag_chat_memory_ttl_sec))
     except Exception as e:
-        logger.warning(f"[chat-memory] 写入摘要失败: {type(e).__name__}: {e}")
+        logger.warning(f"[chat-memory] 写入摘要失败: {type(e).__name__}")
 
 
 async def clear_session(session_id: str) -> bool:
@@ -195,10 +197,13 @@ async def clear_session(session_id: str) -> bool:
     if client is None:
         return False
     try:
-        await client.delete(_messages_key(session_id), _summary_key(session_id), _meta_key(session_id))
+        await client.delete(
+            _messages_key(session_id), _summary_key(session_id),
+            _meta_key(session_id), _reports_key(session_id),
+        )
         return True
     except Exception as e:
-        logger.warning(f"[chat-memory] 清空会话失败: {type(e).__name__}: {e}")
+        logger.warning(f"[chat-memory] 清空会话失败: {type(e).__name__}")
         return False
 
 
@@ -210,15 +215,8 @@ async def load_session(session_id: str) -> dict[str, Any]:
 
 
 async def append_diagnosis_report(report: str, *, session_id: str | None = None) -> None:
-    """AIOps 诊断生成的最终报告写到共享 list, 供 RAG Chat 联网判断使用.
-
-    设计:
-      - 跨 RAG Chat session 共享 (key 不带 session_id), 因为 AIOps 诊断的
-        session_id 与 RAG Chat 的 'web-chat' 不同, 用全局 list 最简单.
-      - 只保留最近 N 份, 避免无限增长.
-      - 单份报告内容截断到 8KB, 防止极端情况撑爆 Redis.
-    """
-    if not report:
+    """只为明确标识的会话缓存报告，旧共享键不读取、不迁移。"""
+    if not report or not session_id or session_id == "default":
         return
     client = await _get_redis()
     if client is None:
@@ -228,34 +226,34 @@ async def append_diagnosis_report(report: str, *, session_id: str | None = None)
         "session_id": session_id or "",
         "report": report[:_DIAGNOSIS_REPORT_MAX_CHARS],
     }
+    key = _reports_key(session_id)
     try:
-        await client.lpush(_DIAGNOSIS_REPORTS_KEY, json.dumps(payload, ensure_ascii=False))
-        await client.ltrim(_DIAGNOSIS_REPORTS_KEY, 0, _DIAGNOSIS_REPORTS_MAX - 1)
-        await client.expire(_DIAGNOSIS_REPORTS_KEY, max(60, settings.rag_chat_memory_ttl_sec))
+        await client.lpush(key, json.dumps(payload, ensure_ascii=False))
+        await client.ltrim(key, 0, _DIAGNOSIS_REPORTS_MAX - 1)
+        await client.expire(key, max(60, settings.rag_chat_memory_ttl_sec))
     except Exception as e:
-        logger.warning(f"[chat-memory] 诊断报告写入失败: {type(e).__name__}: {e}")
+        logger.warning(f"[chat-memory] 诊断报告写入失败: {type(e).__name__}")
 
 
-async def get_recent_diagnosis_reports(limit: int = 3) -> list[dict[str, Any]]:
-    """RAG Chat 联网判断时读取最近若干份 AIOps 诊断报告 (按时间倒序).
-
-    Returns:
-        list[{"ts": iso, "session_id": str, "report": str}]
-    """
+async def get_recent_diagnosis_reports(*, session_id: str, limit: int = 3) -> list[dict[str, Any]]:
+    """未指定会话时不猜测用户想追问的是哪次诊断。"""
+    if not session_id or session_id == "default" or limit < 1:
+        return []
+    key = _reports_key(session_id)
     client = await _get_redis()
     if client is None:
         return []
     try:
-        rows = await client.lrange(_DIAGNOSIS_REPORTS_KEY, 0, max(0, limit - 1))
+        rows = await client.lrange(key, 0, max(0, limit - 1))
         out: list[dict[str, Any]] = []
         for row in rows:
             try:
                 item = json.loads(row)
             except Exception:
                 continue
-            if isinstance(item, dict) and item.get("report"):
+            if isinstance(item, dict) and item.get("session_id") == session_id and item.get("report"):
                 out.append(item)
         return out
     except Exception as e:
-        logger.warning(f"[chat-memory] 诊断报告读取失败: {type(e).__name__}: {e}")
+        logger.warning(f"[chat-memory] 诊断报告读取失败: {type(e).__name__}")
         return []

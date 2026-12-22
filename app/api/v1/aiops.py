@@ -8,7 +8,7 @@ POST /api/v1/aiops/diagnose
 import json
 from typing import AsyncIterator
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 from loguru import logger
 from sse_starlette.sse import EventSourceResponse
 
@@ -43,7 +43,10 @@ router = APIRouter(prefix="/aiops", tags=["aiops"])
     ),
 )
 async def aiops_diagnose(req: DiagnosisRequest) -> EventSourceResponse:
-    logger.info(f"[aiops] session={req.session_id}, q={req.query[:60]}...")
+    if not req.resume_action and not req.query.strip():
+        raise HTTPException(422, "请输入告警内容")
+    if req.resume_action and "session_id" not in req.model_fields_set:
+        raise HTTPException(422, "请指定待审批会话")
 
     async def event_generator() -> AsyncIterator[dict]:
         try:
@@ -58,14 +61,14 @@ async def aiops_diagnose(req: DiagnosisRequest) -> EventSourceResponse:
                     "data": json.dumps(sse_event, ensure_ascii=False),
                 }
         except Exception as e:
-            logger.exception(f"[aiops] stream 异常: {e}")
+            logger.error(f"[aiops] 流异常类型为 {type(e).__name__}")
             yield {
                 "event": "message",
                 "data": json.dumps(
                     {
                         "type": "error",
                         "stage": "stream_failure",
-                        "message": str(e),
+                        "message": "诊断中断，请核对已有结果",
                         "data": {"error_type": type(e).__name__},
                     },
                     ensure_ascii=False,

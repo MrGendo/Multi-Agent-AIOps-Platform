@@ -149,7 +149,35 @@ class TestDialogue:
         )
         assert result["verdict"] == "malicious"
         assert result["verdict_changed"] is True
+        assert s.to_dict()["confidence"] == result["confidence"] == 0.88
         assert len(s.turns) == 2  # user + assistant
+
+    async def test_turns_follow_evidence_order(self, monkeypatch, tmp_path):
+        import asyncio
+
+        monkeypatch.setattr(dlg, "SESSIONS_DIR", tmp_path)
+        monkeypatch.setattr(dlg, "get_chat_llm", lambda **kw: object())
+        session = self._make_session()
+        session.turns = []
+        started, finish = asyncio.Event(), asyncio.Event()
+
+        async def decide(**kwargs):
+            if not started.is_set():
+                started.set()
+                await finish.wait()
+                return dlg.VerdictUpdate(reply="初步判断", verdict="suspicious")
+            return dlg.VerdictUpdate(reply="已核实", verdict="benign")
+
+        monkeypatch.setattr(dlg, "ainvoke_structured", decide)
+        async with asyncio.timeout(5):
+            first = asyncio.create_task(dlg.dialogue_turn(session, "初步信息"))
+            await started.wait()
+            second = asyncio.create_task(dlg.dialogue_turn(session, "新证据"))
+            await asyncio.sleep(0)
+            finish.set()
+            await asyncio.gather(first, second)
+        assert session.verdict == "benign"
+        assert [t.content for t in session.turns] == ["初步信息", "初步判断", "新证据", "已核实"]
 
     async def test_dialogue_llm_failure_fail_soft(self, monkeypatch, tmp_path):
         monkeypatch.setattr(dlg, "SESSIONS_DIR", tmp_path)

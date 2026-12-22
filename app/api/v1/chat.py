@@ -40,7 +40,7 @@ router = APIRouter(prefix="/chat", tags=["chat"])
     ),
 )
 async def chat_stream(req: ChatRequest) -> EventSourceResponse:
-    logger.info(f"[chat] session={req.session_id}, q={req.question[:60]}...")
+    logger.info(f"[chat] 问题长度={len(req.question)}")
 
     async def event_generator() -> AsyncIterator[dict]:
         try:
@@ -58,18 +58,22 @@ async def chat_stream(req: ChatRequest) -> EventSourceResponse:
                     "event": "message",
                     "data": json.dumps(event, ensure_ascii=False),
                 }
+                if event.get("type") == "error":
+                    return
             yield {"event": "message", "data": json.dumps({"type": "end"})}
 
         except Exception as e:
-            logger.exception(f"[chat] stream 异常: {e}")
+            logger.error(f"[chat] 流异常类型为 {type(e).__name__}")
             yield {
                 "event": "message",
                 "data": json.dumps(
-                    {"type": "error", "message": str(e)}, ensure_ascii=False
+                    {"type": "error", "message": "聊天暂不可用，请稍后重试"}, ensure_ascii=False
                 ),
             }
 
-    return EventSourceResponse(event_generator())
+    # 省略编号时让调用方可以继续追问。只把服务端生成的编号放到响应头。
+    headers = {"X-Session-ID": req.session_id} if "session_id" not in req.model_fields_set else {}
+    return EventSourceResponse(event_generator(), headers=headers)
 
 
 @router.get(
@@ -90,7 +94,7 @@ async def get_chat_history(session_id: str) -> dict:
 @router.delete(
     "/sessions/{session_id}",
     summary="清空 RAG Chat 会话记忆",
-    description="删除指定 session_id 的 Redis 会话摘要与消息历史。",
+    description="删除指定 session_id 的 Redis 会话摘要、消息历史和诊断报告缓存。",
 )
 async def clear_chat_session(session_id: str) -> dict:
     cleared = await chat_memory.clear_session(session_id)

@@ -22,7 +22,7 @@ from app.db.persistence import persistence
 def _fresh_db(tmp_path):
     db_session.reset_for_tests(f"sqlite+aiosqlite:///{tmp_path}/read.db")
     yield
-    db_session.reset_for_tests()
+    asyncio.run(db_session.close_db())
     import os
 
     os.environ.pop("DATABASE_URL", None)

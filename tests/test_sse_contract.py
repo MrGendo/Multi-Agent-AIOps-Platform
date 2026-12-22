@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any, AsyncIterator, Dict, List
 
 import pytest
@@ -28,6 +29,9 @@ class _FakeGraph:
 
     def __init__(self, node_events: List[Dict[str, Any]]):
         self._events = node_events
+
+    async def aget_state(self, config):
+        return SimpleNamespace(values={}, next=())
 
     async def astream(self, *args: Any, **kwargs: Any) -> AsyncIterator[Dict[str, Any]]:
         for ev in self._events:
@@ -88,18 +92,19 @@ async def test_stream_starts_and_completes(reset_graph_cache):
 # 契约 5: 源头异常 → error 事件收尾 (不允许裸异常)
 # ============================================================
 async def test_graph_exception_becomes_error_event(reset_graph_cache):
-    class _Boom:
+    class _Boom(_FakeGraph):
         async def astream(self, *a: Any, **k: Any) -> AsyncIterator[Dict[str, Any]]:
             yield {"planner": {"plan": ["s1"]}}
             raise RuntimeError("graph exploded")
 
-    aiops_service._graph = _Boom()
+    aiops_service._graph = _Boom([])
     events = await _collect(aiops_service.stream_diagnose("q", session_id="t3"))
     types = [e["type"] for e in events]
 
     assert "error" in types, types
     err = [e for e in events if e["type"] == "error"][-1]
-    assert "graph exploded" in err["message"]
+    assert err["data"]["error_type"] == "RuntimeError"
+    assert "graph exploded" not in err["message"]
     assert types[-1] == "error"
 
 
@@ -123,3 +128,60 @@ async def test_concurrency_limit_rejected_gracefully(reset_graph_cache, monkeypa
     finally:
         for _ in range(max(1, n)):
             aiops_service._agent_semaphore.release()
+
+
+async def test_security_disconnect_stops_graph_and_preserves_last_event(monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from app.agents.stream_sink import emit
+    from app.security import graph, service
+
+    stopped = asyncio.Event()
+
+    class SlowGraph:
+        async def astream(self, *args, **kwargs):
+            try:
+                await emit({"type": "scout_step", "message": "合成证据"})
+                await asyncio.Event().wait()
+                yield {}
+            finally:
+                stopped.set()
+
+    monkeypatch.setattr(service, "classify_domain", AsyncMock(return_value={"domain": "security"}))
+    monkeypatch.setattr(graph, "build_secops_graph", SlowGraph)
+    stream = service.stream_triage("合成事件")
+    async with asyncio.timeout(3):
+        async for item in stream:
+            if item["type"] == "scout_step":
+                assert item["message"] == "合成证据"
+                break
+        await stream.aclose()
+        await stopped.wait()
+
+
+async def test_diagnosis_disconnect_releases_session_and_slot(monkeypatch):
+    import asyncio
+
+    stopped = asyncio.Event()
+
+    class SlowGraph(_FakeGraph):
+        async def astream(self, *args, **kwargs):
+            try:
+                yield {"planner": {"plan": ["合成步骤"]}}
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+
+    monkeypatch.setattr(aiops_service, "_graph", SlowGraph([]))
+    monkeypatch.setattr(aiops_service, "_agent_semaphore", asyncio.Semaphore(2))
+    async with asyncio.timeout(3):
+        stream = aiops_service.stream_diagnose("演练", session_id="same")
+        assert (await anext(stream))["type"] == "start"
+        assert (await anext(stream))["type"] == "plan"
+        blocked = await _collect(aiops_service.stream_diagnose("另一告警", session_id="same"))
+        assert blocked[-1]["stage"] == "session_in_use"
+        await stream.aclose()
+        await stopped.wait()
+        assert "same" not in aiops_service._active_sessions
+        assert not aiops_service._agent_semaphore.locked()

@@ -15,7 +15,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "mcp_servers"))
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture()
 async def mcp_tool_list():
     """连接 semicon_server 的 mcp 实例, 返回工具列表."""
     from fastmcp import Client
@@ -37,6 +37,12 @@ async def test_five_tools_exposed(mcp_tool_list):
     } <= names
 
 
+def _schema(tool):
+    # MCP SDK 新旧版分别使用蛇形和驼峰字段，按实际对象能力读取。
+    schema = tool.input_schema if hasattr(tool, "input_schema") else tool.inputSchema
+    return schema if isinstance(schema, dict) else json.loads(schema)
+
+
 async def test_tool_schemas_have_required_params(mcp_tool_list):
     tools = {t.name: t for t in mcp_tool_list}
     for name in [
@@ -45,15 +51,11 @@ async def test_tool_schemas_have_required_params(mcp_tool_list):
         "chiller_temp",
         "equipment_alarm_list",
     ]:
-        schema = tools[name].inputSchema
-        if not isinstance(schema, dict):
-            schema = json.loads(schema)
+        schema = _schema(tools[name])
         assert "equipment_id" in schema.get("properties", {}), name
         assert schema.get("required") == ["equipment_id"], name
 
-    yschema = tools["wafer_yield_trend"].inputSchema
-    if not isinstance(yschema, dict):
-        yschema = json.loads(yschema)
+    yschema = _schema(tools["wafer_yield_trend"])
     assert yschema["properties"]["equipment_id"]["type"] == "string"
     assert yschema["properties"]["hours"]["type"] == "integer"
     assert yschema.get("required") == ["equipment_id"]

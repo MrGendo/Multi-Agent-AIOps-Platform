@@ -42,7 +42,7 @@ async def stream_triage(
         SSE 事件字典, 类型: start/domain_classified/triage/analyst/critic/
         report/complete/error
     """
-    logger.info(f"[secops] session={session_id} | query={query[:100]}...")
+    logger.info(f"[secops] 告警长度={len(query)}")
     t0 = time.perf_counter()
 
     yield _make_event(
@@ -80,74 +80,56 @@ async def stream_triage(
     from app.security.graph import build_secops_graph
 
     graph = build_secops_graph()
-    # scout_step 等图内事件经 stream_sink 旁路外送 (与 AIOps 域同机制):
-    # set_sink 设进当前 context, graph.astream 的任务树自动复制继承
-    token_queue: asyncio.Queue[Dict[str, Any]] = asyncio.Queue(maxsize=256)
-    set_sink(token_queue)
+    # 旁路取证和图节点共用一个有界队列，终止标记排在最后一条证据之后。
+    events: asyncio.Queue[Dict[str, Any]] = asyncio.Queue(maxsize=512)
+    final_state: Dict[str, Any] = {}
+    disconnected = False
 
+    async def run_graph() -> None:
+        set_sink(events)
+        try:
+            async for event in graph.astream(
+                {"input": query, "session_id": session_id},
+                config={"recursion_limit": 30},
+            ):
+                for node_name, output in event.items():
+                    if not isinstance(output, dict):
+                        continue
+                    final_state.update(output)
+                    async for item in _convert_secops_event(node_name, output):
+                        await events.put({"node_event": item})
+        finally:
+            if not disconnected:
+                await events.put({"__done__": True})
+
+    runner = asyncio.create_task(run_graph())
     try:
-        final_state: Dict[str, Any] = {}
-
-        yield_queue: asyncio.Queue[Dict[str, Any]] = asyncio.Queue(maxsize=512)
-
-        async def _run_graph() -> None:
-            try:
-                async for event in graph.astream(
-                    {"input": query, "session_id": session_id},
-                    config={"recursion_limit": 30},
-                ):
-                    for node_name, node_output in event.items():
-                        if not isinstance(node_output, dict):
-                            continue
-                        final_state.update(node_output)
-                        async for sse_event in _convert_secops_event(node_name, node_output):
-                            await yield_queue.put(sse_event)
-            except Exception as exc:
-                await yield_queue.put({"__graph_error__": exc})
-            finally:
-                await token_queue.put({"__done__": True})
-                await yield_queue.put({"__graph_end__": True})
-
-        async def _pump_sink() -> None:
-            """把 stream_sink 旁路事件 (scout_step) 转进统一队列."""
+        try:
             while True:
-                item = await token_queue.get()
+                item = await events.get()
                 if item.get("__done__"):
-                    return
-                payload = {
-                    k: v for k, v in item.items()
-                    if k not in ("type", "message", "stage")
-                }
-                await yield_queue.put(
-                    _make_event(
-                        item.get("type", "scout_step"),
-                        item.get("stage", "scout"),
-                        message=item.get("message", ""),
-                        **payload,
+                    break
+                if "node_event" in item:
+                    yield item["node_event"]
+                else:
+                    payload = {k: v for k, v in item.items() if k not in ("type", "message", "stage")}
+                    yield _make_event(
+                        item.get("type", "scout_step"), item.get("stage", "scout"),
+                        message=item.get("message", ""), **payload,
                     )
-                )
-
-        asyncio.create_task(_run_graph())
-        pumper = asyncio.create_task(_pump_sink())
-        graph_error: Exception | None = None
-        while True:
-            item = await yield_queue.get()
-            if item.get("__graph_end__"):
-                break
-            if item.get("__graph_error__"):
-                graph_error = item["__graph_error__"]
-                continue
-            yield item
-        if not pumper.done():
-            await asyncio.wait_for(pumper, timeout=2)
-        if graph_error is not None:
-            raise graph_error
+            await runner
+        finally:
+            # 用户停止时一并回收模型任务，即便消费者已退出且队列满也不等待写入。
+            disconnected = True
+            if not runner.done():
+                runner.cancel()
+            await asyncio.gather(runner, return_exceptions=True)
     except Exception as exc:
-        logger.exception(f"[secops] session={session_id} | 研判子图异常: {exc}")
+        logger.error(f"[secops] 研判子图异常类型为 {type(exc).__name__}")
         yield _make_event(
             "error",
             "triage_failed",
-            message=f"安全研判失败: {type(exc).__name__}: {exc}",
+            message="安全研判失败，请核对已收到的证据",
             error_type=type(exc).__name__,
         )
         return
