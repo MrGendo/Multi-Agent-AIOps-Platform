@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 import uuid
@@ -96,6 +97,7 @@ class TriageSession:
         confidence: float = 0.0,
     ) -> None:
         self.session_id = session_id
+        self.turn_lock = asyncio.Lock()
         self.alert_text = alert_text
         self.report = report
         self.verdict = verdict
@@ -313,6 +315,12 @@ async def _build_dialogue_messages(session: TriageSession) -> List[Dict[str, str
 
 async def dialogue_turn(session: TriageSession, user_input: str) -> Dict[str, Any]:
     """处理一轮对话: 记录 → LLM 带全上下文研判 → 更新会话 → 持久化."""
+    # 避免较早的回复覆盖已基于新证据更新的判定。
+    async with session.turn_lock:
+        return await _dialogue_turn(session, user_input)
+
+
+async def _dialogue_turn(session: TriageSession, user_input: str) -> Dict[str, Any]:
     session.turns.append(DialogueTurn(role="user", content=user_input))
     # 用户输入视为潜在证据贡献 (结束沉淀时汇总)
     if len(user_input) > 40:  # 短句是提问不是证据
@@ -378,6 +386,11 @@ async def dialogue_turn(session: TriageSession, user_input: str) -> Dict[str, An
 
 async def close_session(session: TriageSession) -> Dict[str, Any]:
     """结束会话: 有证据贡献时把「对话补充证据 + 最终判定」沉淀为经验入库."""
+    async with session.turn_lock:
+        return await _close_session(session)
+
+
+async def _close_session(session: TriageSession) -> Dict[str, Any]:
     result = {"consolidated": False, "reason": ""}
     if not session.evidence_contribs:
         result["reason"] = "无补充证据, 无需沉淀"

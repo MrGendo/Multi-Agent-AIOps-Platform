@@ -160,7 +160,6 @@ async def stream_chat(
     if web_search:
         yield progress("web", "正在联网补充资料", "", data={"provider": get_web_search_provider()})
 
-    retrieve_task = asyncio.create_task(build_context(rewritten_question, top_k))
     web_task = asyncio.create_task(
         build_web_context(
             rewritten_question,
@@ -170,32 +169,38 @@ async def stream_chat(
             extra_reports=[item["report"] for item in recent_reports],
         )
     )
-    retrieval_failed = False
     try:
-        context, hits, sources, hits_meta = await retrieve_task
-    except Exception as exc:
-        logger.error(f"[rag] 知识库检索失败, 启用降级: {type(exc).__name__}")
-        retrieval_failed = True
-        fallback = get_agent_harness().rag_fallback(stage="retrieve", exc=exc)
-        context = fallback["context"]
-        hits = 0
-        sources = fallback["sources"]
-        hits_meta = fallback["hits_meta"]
-        yield progress(
-            "retrieve_degraded", "知识库检索降级", fallback["event_data"]["error_type"],
-            mark_start=True, data={k: v for k, v in fallback["event_data"].items() if k != "error"},
-        )
-    if hits:
-        src_preview = ", ".join(dict.fromkeys(sources[:3])) if sources else ""
-        yield progress(
-            "retrieve_done", f"检索完成, 命中 {hits} 个片段", src_preview,
-            mark_start=True, data={"hits": hits_meta, "top_k": top_k, "mode": mode_text},
-        )
-    elif not retrieval_failed:
-        yield progress(
-            "retrieve_done", "知识库未命中相关内容", "",
-            mark_start=True, data={"hits": [], "top_k": top_k, "mode": mode_text},
-        )
+        retrieval_failed = False
+        try:
+            context, hits, sources, hits_meta = await build_context(rewritten_question, top_k)
+        except Exception as exc:
+            logger.error(f"[rag] 知识库检索失败, 启用降级: {type(exc).__name__}")
+            retrieval_failed = True
+            fallback = get_agent_harness().rag_fallback(stage="retrieve", exc=exc)
+            context = fallback["context"]
+            hits = 0
+            sources = fallback["sources"]
+            hits_meta = fallback["hits_meta"]
+            yield progress(
+                "retrieve_degraded", "知识库检索降级", fallback["event_data"]["error_type"],
+                mark_start=True, data={k: v for k, v in fallback["event_data"].items() if k != "error"},
+            )
+        if hits:
+            src_preview = ", ".join(dict.fromkeys(sources[:3])) if sources else ""
+            yield progress(
+                "retrieve_done", f"检索完成, 命中 {hits} 个片段", src_preview,
+                mark_start=True, data={"hits": hits_meta, "top_k": top_k, "mode": mode_text},
+            )
+        elif not retrieval_failed:
+            yield progress(
+                "retrieve_done", "知识库未命中相关内容", "",
+                mark_start=True, data={"hits": [], "top_k": top_k, "mode": mode_text},
+            )
+    except BaseException:
+        # 检索期间或发送进度时可能断开，不能把并行搜索留在后台。
+        web_task.cancel()
+        await asyncio.gather(web_task, return_exceptions=True)
+        raise
 
     try:
         web_context, web_sources, web_hits, web_skip_reason = await web_task

@@ -19,9 +19,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 from uuid import uuid4
@@ -88,6 +89,7 @@ class CorrelationSession:
     status: str = "active"
     report: Optional[Dict[str, Any]] = None
     disposition: Optional[Dict[str, Any]] = None  # 处置登记 (resolved/false_positive/deferred)
+    turn_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False, compare=False)
 
 
 
@@ -160,6 +162,14 @@ def _to_dict(session: CorrelationSession) -> Dict[str, Any]:
     }
 
 
+def _report_state(d: dict) -> tuple[str, Optional[dict]]:
+    # 旧版本曾把失败占位结果写成已结案。读取时恢复重试能力，不批量改写文件。
+    report = d.get("report")
+    if report and report.get("llm_failed"):
+        return "active", None
+    return d.get("status", "active"), report
+
+
 def _from_dict(d: Dict[str, Any]) -> CorrelationSession:
     session = CorrelationSession(cid=d["cid"], created_at=d.get("created_at", ""))
     session.alerts = [
@@ -182,8 +192,7 @@ def _from_dict(d: Dict[str, Any]) -> CorrelationSession:
         for t in d.get("turns", [])
     ]
     session.last_summary = d.get("last_summary", "")
-    session.status = d.get("status", "active")
-    session.report = d.get("report")
+    session.status, session.report = _report_state(d)
     session.disposition = d.get("disposition")
     return session
 
@@ -252,14 +261,14 @@ def list_sessions(limit: int = 20) -> List[Dict[str, Any]]:
     for path in CORRELATION_DIR.glob("*.json"):
         try:
             d = json.loads(path.read_text(encoding="utf-8"))
-            report = d.get("report") or {}
+            status, report = _report_state(d)
             items.append({
                 "cid": d.get("cid", path.stem),
                 "created_at": d.get("created_at", ""),
                 "alerts": len(d.get("alerts", [])),
                 "turns": len(d.get("turns", [])),
-                "status": d.get("status", "active"),
-                "verdict": report.get("verdict", ""),
+                "status": status,
+                "verdict": (report or {}).get("verdict", ""),
                 "summary": (d.get("last_summary") or "")[:120],
             })
         except Exception:
@@ -496,6 +505,14 @@ async def correlation_turn(cid: str, user_input: str, *, emit: Optional[EmitFn] 
     session = get_session(cid)
     if session is None:
         session = create_session(cid)
+    # 同一会话的追加和出报告共用锁，生成报告期间不能静默混入未分析的告警。
+    async with session.turn_lock:
+        return await _correlation_turn(session, user_input, emit, model)
+
+
+async def _correlation_turn(
+    session: CorrelationSession, user_input: str, emit: Optional[EmitFn], model: str,
+) -> dict:
     # 新会话时入参 cid 为空 — 后续 emit/落库统一用 session.cid (真实 id)
     cid = session.cid
     if session.status == "reported":
@@ -514,8 +531,12 @@ async def correlation_turn(cid: str, user_input: str, *, emit: Optional[EmitFn] 
     # ① 提取 IOC → CorrAlert 追加
     iocs = extract_iocs(user_input)
     src_ip = (iocs.get("ips") or [""])[0]
-    session.alerts.append(CorrAlert(raw=user_input, source="chat", src_ip=src_ip, ts=ts, iocs=iocs))
-    alert_index = len(session.alerts) - 1
+    alert = CorrAlert(raw=user_input, source="chat", src_ip=src_ip, ts=ts, iocs=iocs)
+    turn = CorrTurn(role="user", content=user_input, ts=ts)
+    alert_index = len(session.alerts)
+    save_session(replace(session, alerts=[*session.alerts, alert], turns=[*session.turns, turn]))
+    session.alerts.append(alert)
+    session.turns.append(turn)
     if emit is not None:
         await emit("corr_alert_added", {
             "cid": cid,
@@ -523,9 +544,6 @@ async def correlation_turn(cid: str, user_input: str, *, emit: Optional[EmitFn] 
             "raw": user_input[:200],
             "iocs": _iocs_summary(iocs),
         })
-    session.turns.append(CorrTurn(role="user", content=user_input, ts=ts))
-    save_session(session)
-
     # ②③ prompt + ReAct 工具 (bind_tools 必须先于 ainvoke, 否则永不调工具)
     tools = _load_tools()
     tools_used: List[str] = []
@@ -622,6 +640,16 @@ async def generate_correlation_report(cid: str, *, emit: Optional[EmitFn] = None
             await emit("corr_error", {"cid": cid, "message": f"关联会话不存在: {cid}"})
         return {"cid": cid, "error": "session_not_found",
                 "message": f"关联会话不存在: {cid}"}
+    async with session.turn_lock:
+        return await _generate_report(session, emit, model)
+
+
+async def _generate_report(session: CorrelationSession, emit: Optional[EmitFn], model: str) -> dict:
+    cid = session.cid
+    if session.status == "reported" and session.report:
+        if emit is not None:
+            await emit("corr_report", {"cid": cid, "report": session.report})
+        return session.report
     if not session.alerts:
         if emit is not None:
             await emit("corr_error", {"cid": cid, "message": "会话内尚无告警, 无法生成报告"})
@@ -657,9 +685,10 @@ async def generate_correlation_report(cid: str, *, emit: Optional[EmitFn] = None
         if emit is not None:
             await emit("corr_error", {"cid": cid, "message": report_dict["conclusion"]})
         return report_dict
+    # 成功写盘后才能复用结果，否则下一次重试会绕过持久化。
+    save_session(replace(session, status="reported", report=report_dict))
     session.status = "reported"
     session.report = report_dict
-    save_session(session)
     if emit is not None:
         await emit("corr_report", {"cid": cid, "report": report_dict})
     logger.info(

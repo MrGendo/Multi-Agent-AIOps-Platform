@@ -217,6 +217,9 @@ async def stream_diagnose(
                 etype = item.get("type", "token")
                 if etype == "precheck" and item.get("status") == "refuted":
                     outcome = "precheck_stopped"
+                elif etype == "report" and outcome == "precheck_stopped" and item.get("report"):
+                    # 预检报告也能在同一会话中追问，但不作为专家诊断经验入库。
+                    await chat_memory.append_diagnosis_report(item["report"], session_id=session_id)
                 payload = {k: v for k, v in item.items() if k not in ("type", "message")}
                 if etype == "usage":
                     input_tokens += int(payload.get("input_tokens") or 0)

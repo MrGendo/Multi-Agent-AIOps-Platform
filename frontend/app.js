@@ -1225,7 +1225,11 @@ async function startAiops(approved) {
         });
         if (!resume) reportEl.querySelectorAll(".hitl-actions button").forEach(b => b.disabled = false);
     } catch (e) {
-        if (e.name === "AbortError") {
+        if (resume && e.stage === "concurrency_limited") {
+            // 仅后端明确未受理时可原会话重试，断流或超时都无法证明未执行。
+            statusEl.textContent = "诊断繁忙，审批未受理，请稍后重试";
+            reportEl.querySelectorAll(".hitl-actions button").forEach(b => b.disabled = false);
+        } else if (e.name === "AbortError") {
             statusEl.textContent = resume ? "已停止等待，审批结果未确认" : "已停止";
         } else {
             statusEl.textContent = resume ? "审批失败，结果未确认" : "诊断失败";
@@ -1446,6 +1450,7 @@ function handleAiopsEvent(ev, planEl, stepsEl, reportEl, statusEl) {
         });
     } else if (t === "action_request") {
         if (!d.plan?.trim()) throw new Error("处置建议为空，请人工核查");
+        if (d.simulation !== true) throw new Error("未确认模拟模式，请人工核查");
         const block = document.createElement("div");
         block.className = "hitl-block";
         block.innerHTML = `
@@ -1463,7 +1468,7 @@ function handleAiopsEvent(ev, planEl, stepsEl, reportEl, statusEl) {
         statusEl.textContent = "正在确认审批状态";
     } else if (t === "complete") {
         const pending = reportEl.querySelector(".hitl-block");
-        if (d.outcome && Boolean(pending) !== (d.outcome === "waiting_approval")) {
+        if (Boolean(pending) !== (d.outcome === "waiting_approval")) {
             throw new Error("审批状态与建议不一致，请人工核查");
         }
         const labels = {
@@ -1471,13 +1476,15 @@ function handleAiopsEvent(ev, planEl, stepsEl, reportEl, statusEl) {
             skipped: "已跳过，未执行", precheck_stopped: "本机连接被拒绝，预检结束",
             waiting_approval: "待人工审批 · 仅模拟",
         };
-        statusEl.textContent = labels[d.outcome] || (pending ? labels.waiting_approval : "诊断完成");
+        statusEl.textContent = labels[d.outcome] || "诊断完成";
         const follow = document.createElement("button");
         follow.className = "btn-ghost";
         follow.textContent = "在聊天中追问";
         follow.onclick = () => {
             if (chatSend.disabled) return alert("请等当前回答结束后再切换对话");
             if (chatSessionId !== currentSessionId) {
+                if (chatInput.value.trim() && !confirm("切换到这次诊断会清空聊天草稿，继续吗？")) return;
+                chatInput.value = "";
                 chatSessionId = currentSessionId;
                 appendChatMsg("assistant", "已切换到这次诊断。若未启用会话缓存，请粘贴相关报告片段。");
             }
@@ -1972,7 +1979,9 @@ async function consumeSSE(response, onEvent, endType = "complete") {
         const type = eventName && eventName !== "message" ? eventName : data?.type;
         if (!type) throw new Error("缺少事件类型");
         if (type === "error" || type === "corr_error") {
-            throw new Error(data.message || data.data?.message || "处理失败，请稍后重试");
+            const error = new Error(data.message || data.data?.message || "处理失败，请稍后重试");
+            error.stage = data.stage;
+            throw error;
         }
         onEvent({ ...data, type });
         finished = type === endType;

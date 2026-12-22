@@ -53,6 +53,8 @@ python scripts/replay_alert_storm.py --requests 32 --rounds 3
 
 调用 `POST /api/v1/aiops/diagnose` 开始新诊断时可省略 `session_id`，从 `start.data.session_id` 取回。指定编号时每轮诊断用新编号，已有检查点返回 `session_in_use`。仅审批恢复传原编号和 `resume_action=true`。收到 `action_request` 后还要等待 `complete.data.outcome=waiting_approval`。模拟、拒绝和跳过分别为 `simulated`、`declined`、`skipped`。丢失检查点或重复审批会返回 `approval_unavailable`。应用重启或多进程切换均可能丢失内存检查点。
 
+`POST /api/v1/chat/stream` 省略会话编号时，从响应头 `X-Session-ID` 取回生成的编号，追问时传入 `session_id`。研判会话在同一进程内按顺序处理。收到 `corr_alert_added` 代表告警已保存，随后即使回答中断，也可直接生成关联报告。报告成功后重复请求会返回已有报告。
+
 目前工作台面向受信任环境。会话隔离不能验证使用者身份。接入多人环境前，需要为历史、回执和管理操作配置身份认证、资源归属及授权。安全设备 Webhook 仍用进程内时间窗口去重，每次实际受理生成新会话编号。上面的数据库去重和重启回放指标适用于 Alertmanager。
 
 ### 复现工作台回归

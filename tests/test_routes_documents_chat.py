@@ -178,6 +178,25 @@ def test_validation_does_not_echo_raw_request(client):
     assert response.json()["data"]["detail"][0]["loc"][-1] == "question"
 
 
+def test_chat_returns_generated_session_for_followup(client, monkeypatch):
+    from app.services import rag_service
+
+    seen = []
+
+    async def fake_stream(question, **kwargs):
+        seen.append(kwargs["session_id"])
+        yield {"type": "token", "content": "合成回复"}
+
+    monkeypatch.setattr(rag_service, "stream_chat", fake_stream)
+    first = client.post("/api/v1/chat/stream", json={"question": "演练"},
+                        headers={"Origin": "https://workbench.example"})
+    assert "X-Session-ID" in first.headers["access-control-expose-headers"]
+    sid = first.headers["X-Session-ID"]
+    again = client.post("/api/v1/chat/stream", json={"question": "继续", "session_id": sid})
+    assert "X-Session-ID" not in again.headers
+    assert sid and seen == [sid, sid]
+
+
 def test_chat_error_is_terminal(client, monkeypatch):
     import json
 

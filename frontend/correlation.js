@@ -3,7 +3,7 @@
 // 事件: corr_alert_added / corr_tool_call / corr_assistant / corr_report / corr_error
 // ============================================================
 let corrCid = null;            // 当前关联会话 id
-let corrTurns = 0;             // 已完成轮数 (≥1 才亮「生成报告」)
+let corrTurns = 0;             // 已确认收录的告警数，回答断流后也能生成报告
 let corrReportMd = "";         // 最近报告的 markdown 源 (导出/复制用)
 
 // 只切换外层容器。已显示的报告和进行中的输出都留在各自的工作区。
@@ -50,7 +50,7 @@ async function sendCorrMsg() {
     statusEl.textContent = "关联分析中…";
     setCorrBusy(true);
     const t0 = performance.now();
-    let answered = false, degraded = false;
+    let answered = false, degraded = false, recorded = false;
 
     try {
         const resp = await fetch(`${API}/secops/correlation`, {
@@ -63,6 +63,11 @@ async function sendCorrMsg() {
             const t = ev.type, d = ev.data || ev;
             if (d.cid) corrCid = d.cid; // 任意事件带 cid 即兜底持有
             if (t === "corr_alert_added") {
+                if (!corrCid || !Number.isInteger(d.alert_index) || d.alert_index < 0) {
+                    throw new Error("收录确认不完整，请核对会话");
+                }
+                recorded = true;
+                corrTurns = Math.max(corrTurns, d.alert_index + 1);
                 corrAppend(`<span class="f-tag tag-triage">收录</span> 第 ${d.alert_index + 1} 条告警已入会话 <span class="t-dim">${escapeHtml(String(d.raw || "").slice(0, 120))}</span>`, "msg msg-sys");
             } else if (t === "corr_tool_call") {
                 corrAppend(corrToolCard(d.name, JSON.stringify(d.args || {}), d.result), "msg msg-tool");
@@ -83,11 +88,16 @@ async function sendCorrMsg() {
             }
         });
         if (!answered || !corrCid) throw new Error("未收到关联结果，请核对后重试");
-        corrTurns++;
+        if (!recorded) corrTurns++; // 兼容只返回研判答案的旧接口
         statusEl.textContent = degraded ? "告警已保存，研判暂不可用" : "可继续补充告警，或生成关联报告";
     } catch (e) {
-        corrAppend("本轮未完成，" + escapeHtml(e.message), "msg msg-sys");
-        statusEl.textContent = "研判未完成";
+        if (recorded) {
+            statusEl.textContent = "告警已保存，研判未完成。无需重发，可生成报告";
+            corrAppend(escapeHtml(statusEl.textContent), "msg msg-sys");
+        } else {
+            corrAppend("本轮未完成，" + escapeHtml(e.message), "msg msg-sys");
+            statusEl.textContent = "研判未完成";
+        }
     } finally {
         setCorrBusy(false);
     }
@@ -102,6 +112,9 @@ function setCorrBusy(busy) {
 }
 
 document.getElementById("secops-corr-new").addEventListener("click", () => {
+    const input = document.getElementById("secops-corr-input");
+    if (input.value.trim() && !confirm("新会话会清空尚未发送的告警，继续吗？")) return;
+    input.value = "";
     corrCid = null;
     corrReportMd = "";
     corrTurns = 0;
@@ -112,7 +125,7 @@ document.getElementById("secops-corr-new").addEventListener("click", () => {
     setText("secops-corr-disp-result", "");
     setText("secops-corr-status", "新会话，等待第一条告警");
     setCorrBusy(false);
-    document.getElementById("secops-corr-input").focus();
+    input.focus();
 });
 
 // --- 生成关联报告 ---

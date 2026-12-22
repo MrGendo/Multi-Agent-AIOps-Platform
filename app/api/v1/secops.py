@@ -68,6 +68,8 @@ class SecurityTriageRequest(BaseModel):
 async def secops_triage(req: SecurityTriageRequest) -> EventSourceResponse:
     if not req.query.strip():
         raise HTTPException(422, "请输入安全告警内容")
+    if req.session_id.startswith("corr-"):
+        raise HTTPException(422, "corr- 前缀仅供关联研判使用，请为单条研判更换会话编号")
     logger.info(f"[secops] 研判输入长度={len(req.query)}")
 
     async def event_generator() -> AsyncIterator[dict]:
@@ -407,7 +409,7 @@ def _append_disposition_history(record: dict) -> None:
 )
 async def secops_correlation_disposition(cid: str, req: DispositionRequest) -> JSONResponse:
     """关联会话处置登记 (显式路由, 避免 /{session_id}/disposition 通配匹配不到两段路径)."""
-    return await secops_disposition(cid, req)
+    return _record_disposition(cid, req, correlation=True)
 
 
 @router.post(
@@ -421,6 +423,11 @@ async def secops_correlation_disposition(cid: str, req: DispositionRequest) -> J
     ),
 )
 async def secops_disposition(session_id: str, req: DispositionRequest) -> JSONResponse:
+    # 保留旧入口按前缀分流的行为，显式关联路由也支持历史自定义编号。
+    return _record_disposition(session_id, req, correlation=session_id.startswith("corr-"))
+
+
+def _record_disposition(session_id: str, req: DispositionRequest, *, correlation: bool):
     now_iso = _time_mod.strftime("%Y-%m-%dT%H:%M:%S", _time_mod.localtime())
     record: dict = {
         "kind": "disposition",
@@ -434,8 +441,8 @@ async def secops_disposition(session_id: str, req: DispositionRequest) -> JSONRe
         "finished_at": now_iso,
     }
 
-    # 关联会话: 写回会话文件 (corr- 前缀且会话存在时)
-    if session_id.startswith("corr-"):
+    # 关联处置必须写回存在的会话，不能只有历史记录。
+    if correlation:
         session = corr.get_session(session_id)
         if session is None:
             return JSONResponse(status_code=404, content={

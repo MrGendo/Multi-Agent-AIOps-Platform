@@ -71,7 +71,9 @@ async def chat_stream(req: ChatRequest) -> EventSourceResponse:
                 ),
             }
 
-    return EventSourceResponse(event_generator())
+    # 省略编号时让调用方可以继续追问。只把服务端生成的编号放到响应头。
+    headers = {"X-Session-ID": req.session_id} if "session_id" not in req.model_fields_set else {}
+    return EventSourceResponse(event_generator(), headers=headers)
 
 
 @router.get(

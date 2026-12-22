@@ -159,6 +159,18 @@ async def test_resume_outcome_and_replay(hitl_e2e, approved, outcome):
     assert not any(e["type"] == "report" for e in again)
 
 
+async def test_precheck_report_available_for_followup(hitl_e2e, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setenv("AIOPS_PRECHECK_ENABLED", "true")
+    monkeypatch.setattr("app.agents.precheck._probe_port", AsyncMock(return_value="Connection refused"))
+    events = [e async for e in service.stream_diagnose("本机 Redis 连接失败", session_id="early")]
+    assert events[-1]["data"]["outcome"] == "precheck_stopped"
+    report = next(e["data"]["report"] for e in events if e["type"] == "report")
+    service.chat_memory.append_diagnosis_report.assert_awaited_once_with(report, session_id="early")
+    service.consolidate_diagnosis_report.assert_not_called()
+
+
 async def test_unknown_approval_does_not_run_graph(hitl_e2e):
     result = [e async for e in service.stream_diagnose("", session_id="expired", resume_action=True)]
     assert result[-1]["stage"] == "approval_unavailable"

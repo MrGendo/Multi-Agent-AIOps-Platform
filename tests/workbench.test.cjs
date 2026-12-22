@@ -11,7 +11,8 @@ const tab = name => page.locator('[data-tab="' + name + '"]').click();
 const ready = id => page.locator("#" + id + ":enabled").waitFor({ state: "attached" });
 const event = (type, data = {}) => ({ type, data });
 const report = event("report", { report: "订单延迟 < 2 秒" });
-const plan = event("action_request", { plan: "建议检查工作进程" });
+const plan = event("action_request", { plan: "建议检查工作进程", simulation: true });
+const waiting = event("complete", { outcome: "waiting_approval" });
 const done = event("complete");
 const failure = { type: "error", message: "依赖服务暂不可用" };
 const stream = (...items) => items.map(item =>
@@ -65,12 +66,48 @@ test("流提前结束，报告和审批状态都不能被确认", async () => {
     assert.equal(await page.locator(".btn-approve:enabled").count(), 0);
 });
 
+for (const [name, frames] of [
+    ["缺少待审批结果", [report, plan, done]],
+    ["未确认模拟模式", [report, event("action_request", { plan: "待核实的操作" }), waiting]],
+]) {
+    test(name + "时保持审批禁用", async () => {
+        await stub("aiops/diagnose", ...frames);
+        await page.fill("#aiops-query", "合成告警");
+        await click("aiops-start");
+        await ready("aiops-start");
+        assert.match(await text("aiops-status"), /失败/);
+        assert.equal(await page.locator(".hitl-actions button:enabled").count(), 0);
+    });
+}
+
+test("后端明确审批未受理时可以使用原编号重试", async () => {
+    const ids = [];
+    const replies = [
+        stream(report, plan, waiting),
+        stream({ ...failure, stage: "concurrency_limited" }),
+        stream(report, event("complete", { outcome: "declined" })),
+    ];
+    await page.route("**/aiops/diagnose", route => {
+        ids.push(route.request().postDataJSON().session_id);
+        return route.fulfill(reply(replies.shift()));
+    });
+    await page.fill("#aiops-query", "合成告警");
+    await click("aiops-start");
+    await page.locator(".btn-deny").click();
+    await ready("aiops-start");
+    assert.match(await text("aiops-status"), /未受理/);
+    await page.locator(".btn-deny").click();
+    await ready("aiops-start");
+    assert.match(await text("aiops-status"), /已拒绝/);
+    assert.ok(ids[0] && ids.length === 3 && new Set(ids).size === 1);
+});
+
 for (const [approved, outcome, status] of [[true, "simulated", /模拟/], [false, "declined", /拒绝/]]) {
     test("待审批不会被完成事件覆盖，选择" + (approved ? "模拟" : "拒绝"), async () => {
         const requests = [];
         await page.route("**/aiops/diagnose", route => {
             requests.push(route.request().postDataJSON());
-            const frames = requests.length === 1 ? [report, plan, done]
+            const frames = requests.length === 1 ? [report, plan, waiting]
                 : [report, event("complete", { outcome })];
             return route.fulfill(reply(stream(...frames)));
         });
@@ -89,7 +126,7 @@ for (const [approved, outcome, status] of [[true, "simulated", /模拟/], [false
 }
 
 test("跨域移交带入原文，保留审批按钮且不自动研判", async () => {
-    await stub("aiops/diagnose", report, event("cross_domain_hint"), plan, done);
+    await stub("aiops/diagnose", report, event("cross_domain_hint"), plan, waiting);
     await page.fill("#aiops-query", "本地合成演练");
     await click("aiops-start");
     await ready("aiops-start");
@@ -219,7 +256,7 @@ test("逐字节分片含中文、BOM、注释、CRLF 和多行数据", async () 
 test("审批缺少本轮报告，即使有终止事件也不能复用上一份结果", async () => {
     let count = 0;
     await page.route("**/aiops/diagnose", r => r.fulfill(reply(++count === 1
-        ? stream(report, plan, done) : stream(event("complete", { outcome: "simulated" })))));
+        ? stream(report, plan, waiting) : stream(event("complete", { outcome: "simulated" })))));
     await page.fill("#aiops-query", "审批演练");
     await click("aiops-start");
     await page.locator(".btn-approve").click();
@@ -227,6 +264,42 @@ test("审批缺少本轮报告，即使有终止事件也不能复用上一份�
     assert.match(await text("aiops-status"), /未确认/);
     assert.match(await text("aiops-report"), /订单延迟/);
     assert.equal(await page.locator(".hitl-actions button:enabled").count(), 0);
+});
+
+test("切换诊断前确认聊天草稿，取消时保留原文", async () => {
+    await tab("chat");
+    await page.fill("#chat-input", "另一事件草稿");
+    await tab("aiops");
+    await stub("aiops/diagnose", report, done);
+    await page.fill("#aiops-query", "诊断");
+    await click("aiops-start");
+    const follow = page.getByText("在聊天中追问", { exact: true });
+    page.once("dialog", d => d.dismiss());
+    await follow.click();
+    assert.equal(await page.inputValue("#chat-input"), "另一事件草稿");
+    page.once("dialog", d => d.accept());
+    await follow.click();
+    assert.equal(await page.inputValue("#chat-input"), "");
+    assert.ok(await page.isVisible("#chat-input"));
+});
+
+test("关联收录后断流仍可出报告，切换会话不带入草稿", async () => {
+    await tab("secops");
+    await click("secops-mode-corr");
+    await stub("secops/correlation", { type: "corr_alert_added", cid: "corr-x", alert_index: 0 });
+    await page.fill("#secops-corr-input", "首条告警");
+    await click("secops-corr-send");
+    await ready("secops-corr-send");
+    assert.ok(await page.isEnabled("#secops-corr-report-btn"));
+    assert.match(await text("secops-corr-status"), /已保存.*无需重发/);
+    await page.fill("#secops-corr-input", "补充证据");
+    page.once("dialog", d => d.dismiss());
+    await click("secops-corr-new");
+    assert.equal(await page.inputValue("#secops-corr-input"), "补充证据");
+    page.once("dialog", d => d.accept());
+    await click("secops-corr-new");
+    assert.equal(await page.inputValue("#secops-corr-input"), "");
+    assert.ok(await page.isDisabled("#secops-corr-report-btn"));
 });
 
 test("聊天追问使用本次诊断编号，首个问题正常返回", async () => {

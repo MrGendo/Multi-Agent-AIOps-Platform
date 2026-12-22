@@ -127,13 +127,8 @@ async def build_web_context(
     try:
         raw_hits = await asyncio.to_thread(search, query, max_results, provider)
     except Exception as e:
-        logger.warning(f"[rag-web] 联网搜索失败: {type(e).__name__}: {e}")
-        return (
-            f"(联网搜索失败: {type(e).__name__}: {e})",
-            [],
-            [],
-            f"{type(e).__name__}: {e}",
-        )
+        logger.warning(f"[rag-web] 联网搜索失败: {type(e).__name__}")
+        return "(联网搜索失败，未使用外部结果)", [], [], "联网搜索服务暂不可用"
 
     if not raw_hits:
         return (

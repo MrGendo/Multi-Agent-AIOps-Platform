@@ -77,7 +77,7 @@ async def test_chat_tool_stream_closes_when_queue_is_full(monkeypatch, disconnec
 
     async def tool_round(**kwargs):
         try:
-            for _ in range(2048):
+            for _ in range(2049):
                 await emit({"type": "step_token", "content": "字"})
             if disconnect:
                 await asyncio.Event().wait()
@@ -103,7 +103,47 @@ async def test_chat_tool_stream_closes_when_queue_is_full(monkeypatch, disconnec
                 break
         await stream.aclose()
         await stopped.wait()
-    assert sum(e["type"] == "token" for e in events) == (1 if disconnect else 2048)
+    assert sum(e["type"] == "token" for e in events) == (1 if disconnect else 2049)
     assert "内部详情" not in str(events)
     assert any(e.get("stage") == "retrieve_degraded" for e in events)
     assert not any(e.get("stage") == "retrieve_done" for e in events)
+
+
+async def test_web_failure_omits_provider_details(monkeypatch):
+    monkeypatch.setattr(web_context.settings, "rag_chat_web_search_enabled", True)
+    monkeypatch.setattr(web_context.settings, "rag_chat_web_search_keywords", "redis")
+    search = Mock(side_effect=RuntimeError("上游内部详情"))
+    monkeypatch.setattr(web_context, "search", search)
+    result = await web_context.build_web_context(
+        "Redis", summary="Redis", recent_messages=[], enabled=True,
+    )
+    search.assert_called_once()
+    assert result[-1] and "上游内部详情" not in str(result)
+
+
+async def test_disconnect_after_retrieval_stops_web_search(monkeypatch):
+    started, stopped = asyncio.Event(), asyncio.Event()
+
+    async def search(*args, **kwargs):
+        try:
+            started.set()
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    async def retrieve(*args):
+        await started.wait()
+        return "", 0, [], []
+
+    monkeypatch.setattr(chat_memory, "load_session", AsyncMock(return_value={}))
+    monkeypatch.setattr(chat_memory, "get_recent_diagnosis_reports", AsyncMock(return_value=[]))
+    monkeypatch.setattr(rag_service, "rewrite_question", AsyncMock(return_value="查询"))
+    monkeypatch.setattr(rag_service, "build_context", retrieve)
+    monkeypatch.setattr(rag_service, "build_web_context", search)
+    stream = rag_service.stream_chat("查询", web_search=True)
+    async with asyncio.timeout(5):
+        async for event in stream:
+            if event.get("stage") == "retrieve_done":
+                break
+        await stream.aclose()
+        assert stopped.is_set()
