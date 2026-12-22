@@ -159,8 +159,14 @@ async function generateCorrReport() {
 function renderCorrReport(r) {
     const el = document.getElementById("secops-corr-report");
     const actions = document.getElementById("secops-corr-report-actions");
-    el.classList.remove("hidden");
-    actions.classList.remove("hidden");
+    // 兼容旧服务。报告引用无效时不显示结案和处置入口。
+    for (const c of r.correlations ?? []) {
+        const ids = c?.alerts_involved;
+        if (!Array.isArray(ids) || !ids.length || typeof c.link !== "string" ||
+            ids.some(n => !Number.isInteger(n) || n < 0 || n >= corrTurns)) {
+            throw new Error("报告引用的告警无效，请重新生成");
+        }
+    }
     const chain = (r.attack_chain || []).map((s, i) => `<li><span class="chain-step">${i + 1}</span> ${escapeHtml(s)}</li>`).join("");
     const corrs = (r.correlations || []).map((c) => `<div class="corr-card"><div class="corr-card-title">告警 ${((c.alerts_involved || []).map((n) => n + 1).join(" ↔ "))} — ${escapeHtml(c.link || "")}</div></div>`).join("");
     const evs = (r.key_evidence || []).map((e) => `<li>${escapeHtml(e)}</li>`).join("");
@@ -186,6 +192,8 @@ function renderCorrReport(r) {
         r.response_actions?.length ? `## 处置建议\n${r.response_actions.map((a) => `- ${a}`).join("\n")}\n` : "",
         r.conclusion ? `## 结论\n${r.conclusion}\n` : "",
     ].join("\n");
+    el.classList.remove("hidden");
+    actions.classList.remove("hidden");
 }
 
 // --- 复制 / 导出 .md ---

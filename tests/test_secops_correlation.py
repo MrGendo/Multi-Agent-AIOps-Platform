@@ -374,3 +374,32 @@ async def test_failed_persistence_does_not_confirm_evidence_or_report(tmp_path, 
     report = await corr.generate_correlation_report(session.cid)
     saved = json.loads((tmp_path / f"{session.cid}.json").read_text())
     assert saved["status"] == "reported" and saved["report"] == report
+
+
+@pytest.mark.parametrize("indices", ["0,1", [True], ["0"], [-1], [1], []])
+async def test_invalid_correlations_do_not_close_session(tmp_path, monkeypatch, indices):
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr(corr, "CORRELATION_DIR", tmp_path)
+    monkeypatch.setattr(corr, "_sessions", {})
+    session = corr.create_session()
+    session.alerts.append(corr.CorrAlert(raw="本轮唯一告警"))
+    bad = corr.CorrelationReport(
+        verdict="suspicious", severity="LOW", conclusion="错误引用",
+        correlations=[{"alerts_involved": indices, "link": "相同地址"}],
+    )
+    monkeypatch.setattr(corr, "get_chat_llm", lambda **kw: _FakeLLM())
+    monkeypatch.setattr(corr, "ainvoke_structured", AsyncMock(return_value=bad))
+    result = await corr.generate_correlation_report(session.cid)
+    assert result["llm_failed"] and session.report is None and session.status == "active"
+
+    # 旧文件中的坏引用也不能把会话永久锁定在结案状态。
+    session.status = "reported"
+    session.report = bad.model_dump()
+    corr.save_session(session)
+    corr._sessions.clear()
+    assert corr.list_sessions()[0]["status"] == "active"
+    assert corr.get_session(session.cid).report is None
+    valid = corr.CorrelationReport(verdict="benign", severity="LOW", conclusion="已核实")
+    monkeypatch.setattr(corr, "ainvoke_structured", AsyncMock(return_value=valid))
+    assert (await corr.generate_correlation_report(session.cid))["conclusion"] == "已核实"

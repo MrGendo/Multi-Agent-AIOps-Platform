@@ -162,10 +162,27 @@ def _to_dict(session: CorrelationSession) -> Dict[str, Any]:
     }
 
 
+def _valid_correlations(links: Any, alert_count: int) -> bool:
+    """模型返回的索引必须能定位到当前会话的真实告警。"""
+    if not isinstance(links, list):
+        return False
+    for item in links:
+        if not isinstance(item, dict) or not isinstance(item.get("link"), str):
+            return False
+        indices = item.get("alerts_involved")
+        if not isinstance(indices, list) or not indices:
+            return False
+        if any(type(i) is not int or not 0 <= i < alert_count for i in indices):
+            return False
+    return True
+
+
 def _report_state(d: dict) -> tuple[str, Optional[dict]]:
     # 旧版本曾把失败占位结果写成已结案。读取时恢复重试能力，不批量改写文件。
     report = d.get("report")
-    if report and report.get("llm_failed"):
+    if report and (report.get("llm_failed") or not _valid_correlations(
+        report.get("correlations", []), len(d.get("alerts", []))
+    )):
         return "active", None
     return d.get("status", "active"), report
 
@@ -664,6 +681,8 @@ async def _generate_report(session: CorrelationSession, emit: Optional[EmitFn], 
             model_name=None,
         )
         report_dict = _normalize_report(report, cid)
+        if not _valid_correlations(report_dict["correlations"], len(session.alerts)):
+            raise ValueError("报告引用了无效告警")
     except Exception as exc:
         logger.warning(f"[Correlation] 报告失败，异常类型为 {type(exc).__name__}")
         report_dict = {

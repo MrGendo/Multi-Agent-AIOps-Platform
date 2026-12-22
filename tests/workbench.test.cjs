@@ -345,6 +345,27 @@ test("切换到历史会话不沿用刚完成的报告、置信度和登记按�
     assert.ok(await page.isHidden("#secops-disposition"));
 });
 
+test("关联报告格式错误时隐藏处置入口，修正后可重试", async () => {
+    await tab("secops");
+    await click("secops-mode-corr");
+    await stub("secops/correlation", { type: "corr_assistant", cid: "corr-bad", answer: { summary: "已收录" } }, done);
+    const indices = ["0", [1], [0]];
+    await page.route("**/corr-bad/report", r => r.fulfill({ json: {
+        conclusion: "检查来源", correlations: [{ alerts_involved: indices.shift(), link: "同一来源" }],
+    } }));
+    await page.fill("#secops-corr-input", "演练告警");
+    await click("secops-corr-send");
+    for (let i = 0; i < 2; i++) {
+        await click("secops-corr-report-btn");
+        await ready("secops-corr-report-btn");
+        assert.ok(await page.isHidden("#secops-corr-report-actions"));
+        assert.match(await text("secops-corr-status"), /可重试/);
+    }
+    await click("secops-corr-report-btn");
+    await page.locator("#secops-corr-report-actions").waitFor();
+    assert.match(await text("secops-corr-report"), /同一来源/);
+});
+
 test("关联报告首次失败可以原会话重试", async () => {
     await tab("secops");
     await click("secops-mode-corr");

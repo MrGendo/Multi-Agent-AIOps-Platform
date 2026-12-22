@@ -66,7 +66,7 @@ def _extract_local_candidates(text: str) -> List[str]:
     explicit = _HOST_PORT_RE.findall(q)
     if any(host != "127.0.0.1" for host in _REMOTE_RE.findall(q)):
         return []
-    if re.search(r"线上|远端|远程|生产环境|集群|容器|实例[:：]|remote", q):
+    if re.search(r"线上|远端|远程|云上|云端|云服务|外网|异地|生产环境|集群|容器|实例[:：]|remote", q):
         return []
     # 短主机名和 IPv6 也可能是远端目标。目标不明确时交给专家，不提前结束诊断。
     remaining = _HOST_PORT_RE.sub(" ", q)
@@ -85,7 +85,7 @@ def _extract_local_candidates(text: str) -> List[str]:
         local = {"localhost": "127.0.0.1", "127.0.0.1": "127.0.0.1", "::1": "::1", "[::1]": "::1"}
         if any(h not in local or len(p) > 5 or not 0 < int(p) <= 65535 for h, p in explicit):
             return []
-        if _PORT_RE.search(remaining) or _PORT_ALT_RE.search(remaining) or ambiguous([int(p) for _, p in explicit]):
+        if re.search(r"\d", remaining) or ambiguous([int(p) for _, p in explicit]):
             return []
         return list(dict.fromkeys(f"{local[h]}:{int(p)}" for h, p in explicit))
 
@@ -96,6 +96,10 @@ def _extract_local_candidates(text: str) -> List[str]:
     if any(len(p) > 5 or not 0 < int(p) <= 65535 for p in raw_ports):
         return []
     ports = [int(p) for p in raw_ports]
+    # “本机 Redis 6380”未使用端口关键字，不能用默认 6379 替代用户写下的数字。
+    unparsed = re.findall(r"\d+", _PORT_ALT_RE.sub(" ", _PORT_RE.sub(" ", q)))
+    if any(len(p) > 5 or int(p) not in (ports or services) for p in unparsed):
+        return []
     if not ports:
         ports = [port for svc, port in _SERVICE_PORTS.items() if svc in words]
     elif ambiguous(ports):
