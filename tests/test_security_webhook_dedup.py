@@ -2,7 +2,53 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+from fastapi import BackgroundTasks
+
 from app.api.v1 import webhook as wh
+
+
+async def test_falco_only_collapses_redelivery(monkeypatch):
+    """跨主机、升级或另一条事件必须独立受理，设备原样重发只投递一次。"""
+    monkeypatch.setattr(wh.security_webhook, "_seen_fp", {}, raising=False)
+    background = BackgroundTasks()
+
+    async def send(**changes):
+        event = {"rule": "示例规则", "output": "同一描述", "priority": "Warning",
+                 "output_fields": {"host.name": "a", "evt.num": 1}, **changes}
+        result = await wh.security_webhook(SimpleNamespace(json=AsyncMock(return_value=event)), background)
+        return bool(result["triggered"])
+
+    assert await send()
+    assert not await send(output_fields={"evt.num": 1, "host.name": "a"})
+    assert await send(output_fields={"host.name": "b", "evt.num": 1})
+    assert await send(priority="Critical", output_fields={"host.name": "b", "evt.num": 1})
+    assert await send(output_fields={"host.name": "a", "evt.num": 2})
+    assert await send(event_id="1", hostname="c", output_fields={})
+    assert not await send(event_id="1", hostname="c", output_fields={}, output="重发文本")
+    assert await send(event_id="2", hostname="c", output_fields={})
+    assert len(background.tasks) == 6
+
+
+async def test_background_keeps_review_flag_for_regression_candidates(monkeypatch):
+    from app.core import notifier
+    from app.security import service
+
+    async def triage(*args, **kwargs):
+        yield {"type": "report", "data": {
+            "report": "需要复核", "verdict": "suspicious",
+            "critic_status": "unavailable", "needs_review": True,
+        }}
+
+    records = []
+    monkeypatch.setattr(service, "stream_triage", triage)
+    monkeypatch.setattr(wh, "_append_history", records.append)
+    monkeypatch.setattr(notifier, "should_notify_security", lambda *_: False)
+    await wh._run_triage_background("测试", "session", {"kind": "security"})
+    assert records[0]["needs_review"] is True
+    assert records[0]["critic_status"] == "unavailable"
 
 
 async def test_security_webhook_dedup_same_fingerprint(monkeypatch):

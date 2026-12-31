@@ -5,19 +5,22 @@
   - mitre_techniques 是否有证据支撑
   - assessment 是否引用了不存在的证据 (捏造 IOC / 捏造情报)
 
-失败语义: fail-open — LLM 审计失败时默认放行, 不能因审计组件故障
-阻塞研判产出 (审计是护栏不是单点).
+无可审内容或审计不可用时保留初步报告，明确提示人工复核。
 """
 
 from __future__ import annotations
+
+import asyncio
 
 from loguru import logger
 
 from app.core.llm import get_chat_llm
 from app.core.structured import ainvoke_structured
 from app.runtime.agent_harness import get_agent_harness
-from app.security.state import SecCriticDecision, SecOpsState
+from app.security.state import SecCriticDecision, SecOpsState, verify_replay_model
 from app.security.untrusted import SECURITY_BOUNDARIES_BLOCK, wrap_untrusted
+
+_AUDIT_TIMEOUT_SECONDS = 15
 
 
 def _build_critic_messages(state: SecOpsState) -> list[dict[str, str]]:
@@ -70,32 +73,28 @@ def _build_critic_messages(state: SecOpsState) -> list[dict[str, str]]:
 
 
 async def sec_critic_node(state: SecOpsState) -> dict:
-    """审计 Analyst 产出: 通过放行 / 驳回回炉.
-
-    Returns: {'critic_passed': bool, 'critic_feedback': str}
-      - 驳回时 feedback 必填 (供 Analyst 重研判)
-      - LLM 失败 fail-open: is_passed=True + logger.warning, 不阻塞流程
-    """
-    assessment = state.get("assessment") or ""
-    if not assessment:
-        # Analyst 没产出可审内容, 无从驳回, 直接放行
-        logger.warning("[SecCritic] 无 Assessment 可审, 放行")
-        return {"critic_passed": True, "critic_feedback": ""}
+    """只有明确驳回时才要求重研判，审计故障直接交人工复核。"""
+    if not (state.get("assessment") or "").strip():
+        logger.warning("[SecCritic] 无评估内容可审，需人工复核")
+        return {"critic_passed": False, "critic_status": "unavailable", "critic_feedback": "无评估内容可审"}
 
     try:
-        harness = get_agent_harness()
-        router_model = harness.router_model()
-        llm = get_chat_llm(model=router_model, temperature=0, timeout=15, max_retries=1)
-        decision: SecCriticDecision = await ainvoke_structured(
-            llm=llm,
-            schema_cls=SecCriticDecision,
-            messages=_build_critic_messages(state),
-            model_name=router_model,
+        router_model = state.get("replay_model") or get_agent_harness().router_model()
+        llm = get_chat_llm(model=router_model, temperature=0, timeout=_AUDIT_TIMEOUT_SECONDS, max_retries=0)
+        verify_replay_model(state, llm)
+        decision: SecCriticDecision = await asyncio.wait_for(
+            ainvoke_structured(
+                llm=llm,
+                schema_cls=SecCriticDecision,
+                messages=_build_critic_messages(state),
+                model_name=router_model,
+            ),
+            timeout=_AUDIT_TIMEOUT_SECONDS,
         )
     except Exception as e:
-        # fail-open: 审计失败不能阻塞研判产出
-        logger.warning(f"[SecCritic] 审计 LLM 失败, fail-open 放行: {e}")
-        return {"critic_passed": True, "critic_feedback": ""}
+        logger.warning(f"[SecCritic] 审计不可用，需人工复核 ({type(e).__name__})")
+        reason = "审计超时" if isinstance(e, asyncio.TimeoutError) else "审计服务不可用"
+        return {"critic_passed": False, "critic_status": "unavailable", "critic_feedback": reason}
 
     is_passed = bool(decision.is_passed)
     feedback = "" if is_passed else (decision.feedback or "审计驳回但未给出意见")
@@ -109,5 +108,6 @@ async def sec_critic_node(state: SecOpsState) -> dict:
 
     return {
         "critic_passed": is_passed,
+        "critic_status": "passed" if is_passed else "rejected",
         "critic_feedback": feedback,
     }

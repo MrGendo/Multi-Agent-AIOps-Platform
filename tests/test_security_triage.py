@@ -203,6 +203,15 @@ async def test_triage_normalizes_invalid_values(monkeypatch):
 # ---------- triage_node: skip 路径 ----------
 
 
+@pytest.mark.parametrize("severity", ["MEDIUM", "HIGH", "CRITICAL", "invalid"])
+async def test_non_low_alert_cannot_skip(monkeypatch, severity):
+    decision = TriageDecision(alert_type="anomaly", severity=severity, should_investigate=False)
+    _install_llm_mock(monkeypatch, decision, [])
+    result = await triage_node({"input": "合成告警"})
+    assert result["should_investigate"] and result["triage_verdict"] == "investigate"
+    assert "fact_sheet" not in result and "verdict" not in result
+
+
 async def test_triage_skip_path_fills_fact_sheet(monkeypatch):
     decision = TriageDecision(
         alert_type="network_scan",

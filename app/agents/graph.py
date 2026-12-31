@@ -45,6 +45,13 @@ from app.agents.orchestrator import orchestrator_node
 from app.agents.merger import merger_node
 from app.agents.critic import critic_node
 from app.agents.state import PlanExecuteState
+from app.runtime.transitions import (
+    EXECUTOR_OK,
+    EXECUTOR_TOOL_ERROR,
+    REPLANNER_FINISHED_EMPTY,
+    REPLANNER_LLM_FAILED,
+    REPLANNER_NOT_FINISHED_EMPTY,
+)
 
 
 # =====================================================================
@@ -63,7 +70,8 @@ def expert_should_end(state: PlanExecuteState) -> Literal["executor", "planner",
 
 
 def route_after_critic(state: PlanExecuteState) -> Literal["executor", "replanner"]:
-    if state.get("critic_passed", True):
+    # 仅明确驳回才重试，审查不可用时保留证据并交给人工复核。
+    if state.get("critic_passed") is not False:
         return "replanner"
     return "executor"
 
@@ -99,22 +107,28 @@ def build_expert_subgraph():
 
 
 async def expert_node(state: PlanExecuteState) -> dict:
-    """包装专家子图的执行，提取 response 放入 expert_reports。"""
-    subgraph = build_expert_subgraph()
-    logger.info(f"[ExpertNode] 开始执行专家子图: {state.get('selected_skill')}")
+    """只向合并节点提交有效报告，失败分支单独记录。"""
+    skill = state.get("selected_skill") or "generic_oncall"
+    logger.info(f"[ExpertNode] 开始执行专家子图: {skill}")
     try:
-        # recursion_limit 设大点防止子图提前中断
+        subgraph = build_expert_subgraph()
         result = await subgraph.ainvoke(state, config={"recursion_limit": 50})
-        response = result.get("response", "该专家未生成有效报告")
-        return {
-            "expert_reports": [response],
-            "transition_history": result.get("transition_history", [])
-        }
     except Exception as e:
-        logger.exception(f"[ExpertNode] 专家子图执行异常: {e}")
-        return {
-            "expert_reports": [f"专家执行异常: {e}"]
-        }
+        logger.warning(f"[ExpertNode] {skill} 执行失败: {type(e).__name__}")
+        return {"expert_failures": [skill]}
+
+    response = result.get("response")
+    history = result.get("transition_history", [])
+    reasons = {item.get("reason") for item in history}
+    # Replanner 异常时仍会生成非空的步骤摘要，不能据此认定专家完成诊断。
+    if (
+        not isinstance(response, str) or not response.strip()
+        or reasons.intersection({REPLANNER_LLM_FAILED, REPLANNER_FINISHED_EMPTY, REPLANNER_NOT_FINISHED_EMPTY})
+        or (EXECUTOR_TOOL_ERROR in reasons and EXECUTOR_OK not in reasons)
+    ):
+        logger.warning(f"[ExpertNode] {skill} 未生成有效报告")
+        return {"expert_failures": [skill]}
+    return {"expert_reports": [response], "transition_history": history}
 
 
 # =====================================================================
@@ -132,13 +146,11 @@ def route_after_orchestrator(state: PlanExecuteState):
     """Orchestrator 之后，判断是直接结束还是扇出(Send)给多个专家。"""
     response = state.get("response", "")
     if response:
-        # 如果 Orchestrator 已经给出了 response (如 out of scope)，直接跳到后面
-        # 这里为了保持逻辑一致，我们直接跳过专家和 Merger，进入 remediation (通常会跳过)
-        return "remediation_planner"
+        return END
 
     skills = state.get("selected_skills", [])
     if not skills:
-        return "remediation_planner"
+        return "merger"
 
     # Send API 并行拉起多个 expert_node
     return [Send("expert_node", {
@@ -146,6 +158,12 @@ def route_after_orchestrator(state: PlanExecuteState):
         "selected_skill": skill,
         "permission_mode": state.get("permission_mode", "")
     }) for skill in skills]
+
+
+def route_after_merger(state: PlanExecuteState) -> Literal["remediation_planner", "__end__"]:
+    if state.get("diagnosis_partial") or not state.get("response", "").strip():
+        return END
+    return "remediation_planner"
 
 
 def route_after_remediation(state: PlanExecuteState) -> Literal["action_executor", "__end__"]:
@@ -177,11 +195,11 @@ def build_aiops_graph():
     workflow.add_conditional_edges(
         "orchestrator",
         route_after_orchestrator,
-        ["expert_node", "remediation_planner"]
+        ["expert_node", "merger", END]
     )
     
     workflow.add_edge("expert_node", "merger")
-    workflow.add_edge("merger", "remediation_planner")
+    workflow.add_conditional_edges("merger", route_after_merger)
     
     workflow.add_conditional_edges(
         "remediation_planner",

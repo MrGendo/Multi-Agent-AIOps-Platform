@@ -327,7 +327,7 @@ class Settings(BaseSettings):
             "防止全量历史 (尤其工具返回 10KB+) 把 LLM 上下文撑爆, 也提速."
         ),
     )
-    harness_max_total_tokens: int = Field(default=0, description="单次 Harness run 的总 token 硬上限, 0 表示不限制")
+    harness_max_total_tokens: int = Field(default=0, description="单次运行累计用量达到此值后停止，0 表示不限制")
     harness_max_total_ms: int = Field(default=0, description="单次 Harness run 的总耗时硬上限, 0 表示不限制")
     harness_budget_warn_ratio: float = Field(default=0.8, description="达到预算比例后输出 warning 事件")
 

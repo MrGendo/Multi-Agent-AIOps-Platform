@@ -15,6 +15,7 @@ from loguru import logger
 
 from app.agents.state import Act, PlanExecuteState, TriedSkill
 from app.core.llm import get_chat_llm
+from app.runtime.budget import invoke_model
 from app.core.structured import ainvoke_structured
 from app.runtime.agent_harness import get_agent_harness
 from app.runtime.transitions import (
@@ -75,7 +76,8 @@ async def _synthesize_final_report(
             timeout=45,
             max_retries=1,
         )
-        resp = await llm.ainvoke(
+        resp = await invoke_model(
+            llm,
             harness.build_report_messages(
                 user_input=user_input,
                 past_steps=past_steps,
@@ -232,11 +234,12 @@ async def replan_node(state: PlanExecuteState) -> PlanExecuteState:
         should_stop_for_nonexistence,
     )
 
-    neg = count_negative_evidence(past_steps)
+    # 模型总结可提示反证，但不能独自触发早停。
+    neg = count_negative_evidence(state.get("probe_steps", []), summaries=past_steps)
     if should_stop_for_nonexistence(neg):
         logger.warning(
             f"[Replanner] 负证据早停: strong={neg.strong} weak={neg.weak}, "
-            f"目标疑似不存在, 提前收尾 (skill={selected_skill})"
+            f"多次独立探测失败，提前收尾 (skill={selected_skill})"
         )
         logger.warning(f"[transition] node=replanner reason={REPLANNER_NEG_EVIDENCE_STOP}")
         return {
@@ -325,8 +328,7 @@ async def replan_node(state: PlanExecuteState) -> PlanExecuteState:
             model_name=replanner_model,
         )
     except Exception as e:
-        detail = f"{type(e).__name__}: {e}"
-        logger.exception(f"[Replanner] 结构化输出失败, 兜底生成报告: {e}")
+        detail = type(e).__name__
         logger.warning(f"[transition] node=replanner reason={REPLANNER_LLM_FAILED} detail={detail}")
         return {
             "response": _force_summary(user_input, past_steps, current_time),
@@ -393,7 +395,7 @@ async def replan_node(state: PlanExecuteState) -> PlanExecuteState:
             current_time=current_time,
             draft=draft,
         )
-        if not report:
+        if not report or not report.strip():
             logger.warning("[Replanner] pro 合成为空且 draft 为空, 走 _force_summary 兜底")
             logger.warning(f"[transition] node=replanner reason={REPLANNER_FINISHED_EMPTY}")
             report = _force_summary(user_input, past_steps, current_time)

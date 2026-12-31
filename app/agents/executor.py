@@ -31,6 +31,7 @@ from app.runtime.transitions import (
     make_transition,
 )
 from app.agents.state import PlanExecuteState
+from app.agents.negative_evidence import collect_probe_results
 from app.agents.stream_sink import emit as emit_stream, set_step
 from app.core.llm import get_chat_llm
 from app.tools.mcp_loader import get_all_tools
@@ -59,7 +60,9 @@ def _get_executor(
     )
     tool_names = tuple(t.name for t in tools)
     harness = get_agent_harness()
-    runner_mode = "parallel" if harness.executor_parallel_enabled() else "serial"
+    # 配额受限时使用能逐轮计量的执行器；串行模式仍限制为每批一个工具。
+    metered = harness.max_total_tokens() or harness.max_total_ms()
+    runner_mode = "parallel" if harness.executor_parallel_enabled() or metered else "serial"
     cache_key = (selected_skill_name or "", tool_names, runner_mode, perm_mode.value)
 
     if cache_key not in _agent_cache:
@@ -150,6 +153,7 @@ async def execute_node(state: PlanExecuteState) -> PlanExecuteState:
 
     transition_reason = EXECUTOR_OK
     transition_detail = f"iter={iteration}/{total_steps}"
+    probes = ""
     try:
         if runner_mode == "parallel":
             llm, parallel_tools = executor
@@ -160,7 +164,7 @@ async def execute_node(state: PlanExecuteState) -> PlanExecuteState:
                 system_prompt=harness.executor_system_prompt(),
                 inputs={"messages": [("user", task_prompt)]},
                 max_iters=policy.max_iters,
-                max_parallel=policy.max_parallel,
+                max_parallel=policy.max_parallel if harness.executor_parallel_enabled() else 1,
                 decisions=decisions,
             )
         else:
@@ -169,11 +173,11 @@ async def execute_node(state: PlanExecuteState) -> PlanExecuteState:
         # 两条路径都返回 {"messages": [...]}, 取最后一条 AI 消息内容
         last_msg = result["messages"][-1]
         answer = _extract_text_content(last_msg)
+        probes = collect_probe_results(result["messages"])
     except Exception as e:
-        logger.exception(f"[Executor] 工具调用失败: {e}")
-        answer = f"[执行失败: {type(e).__name__}: {e}]"
+        answer = f"[执行失败: {type(e).__name__}]"
         transition_reason = EXECUTOR_TOOL_ERROR
-        transition_detail = f"{type(e).__name__}: {e}"
+        transition_detail = type(e).__name__
         logger.warning(f"[transition] node=executor reason={transition_reason} detail={transition_detail}")
 
     preview = answer[:100].replace("\n", " ")
@@ -191,6 +195,7 @@ async def execute_node(state: PlanExecuteState) -> PlanExecuteState:
 
     return {
         "past_steps": [(current_step, answer)],
+        "probe_steps": [(current_step, probes)] if probes else [],
         "iteration": iteration,
         "selected_skill": selected_skill_name,  # 回写: aiops_service 转 step_complete 事件时带上专家归属
         "critic_feedback": "", # 清空之前的驳回意见，避免无限循环时带错

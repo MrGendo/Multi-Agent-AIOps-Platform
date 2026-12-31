@@ -23,6 +23,7 @@ from loguru import logger
 from pydantic import BaseModel, Field
 
 from app.core.llm import get_chat_llm
+from app.runtime.budget import invoke_model
 from app.core.structured import ainvoke_structured
 
 # 调查子代理可用的工具名 (MCP 只读探针 + web_search; 需对应 MCP server 在跑)
@@ -121,7 +122,7 @@ async def run_investigation(alert_text: str, objective: str, context: str = "") 
     tool_log: List[str] = []
     try:
         for _round in range(4):
-            ai: AIMessage = await bound_llm.ainvoke(messages)
+            ai: AIMessage = await invoke_model(bound_llm, messages)
             messages.append(ai)
             if not ai.tool_calls:
                 break

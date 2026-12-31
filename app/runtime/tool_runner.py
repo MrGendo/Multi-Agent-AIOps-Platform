@@ -29,6 +29,7 @@ from loguru import logger
 
 from app.core.metrics import record_tool_call
 from app.core.resilience import get_breaker
+from app.runtime.budget import charge_usage, check_budget
 from app.tools.meta import get_meta
 
 
@@ -128,6 +129,12 @@ async def _invoke_tool(tool: BaseTool, args: Dict[str, Any]) -> str:
         result = await tool.ainvoke(args)
     else:
         result = tool.invoke(args)
+    # MCP 适配器返回文本块列表。保留换行，避免把工具结果转成带转义符的 Python 表示。
+    if isinstance(result, list) and result and all(
+        isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)
+        for block in result
+    ):
+        return "\n".join(block["text"] for block in result)
     return result if isinstance(result, str) else str(result)
 
 
@@ -141,6 +148,7 @@ async def _safe_invoke_tool(
     - 工具抛错 → record_failure 后转成 "[执行失败: ...]" 字符串, 不让 gather 整批挂掉
     - 结果超长 → 按 ToolMeta.max_result_chars 截断
     """
+    check_budget()
     name = tool_call["name"]
     meta = get_meta(name)
     breaker = get_breaker(name)
@@ -219,6 +227,34 @@ async def _safe_invoke_tool(
 # ============================================================
 # 主入口
 # ============================================================
+async def _report_usage(ai_msg: AIMessage, round_number: int) -> None:
+    """无论正常结束还是部分响应后断流，都在下一次请求前核算本次用量。"""
+    usage_meta = getattr(ai_msg, "usage_metadata", None) or {}
+    resp_meta = getattr(ai_msg, "response_metadata", None) or {}
+    # DeepSeek 的 prompt_cache_hit_tokens / prompt_cache_miss_tokens 在 raw token_usage 里
+    raw_usage = (resp_meta.get("token_usage") if isinstance(resp_meta, dict) else None) or {}
+    if usage_meta or raw_usage:
+        payload = {
+            "type": "usage",
+            "round": round_number,
+            "input_tokens": int(usage_meta.get("input_tokens") or raw_usage.get("prompt_tokens") or 0),
+            "output_tokens": int(usage_meta.get("output_tokens") or raw_usage.get("completion_tokens") or 0),
+            "total_tokens": int(usage_meta.get("total_tokens") or raw_usage.get("total_tokens") or 0),
+        }
+        # DeepSeek 缓存命中字段, 没有就置 0
+        cache_hit = raw_usage.get("prompt_cache_hit_tokens")
+        cache_miss = raw_usage.get("prompt_cache_miss_tokens")
+        if cache_hit is not None or cache_miss is not None:
+            payload["cache_hit_tokens"] = int(cache_hit or 0)
+            payload["cache_miss_tokens"] = int(cache_miss or 0)
+        model_name = resp_meta.get("model_name") if isinstance(resp_meta, dict) else None
+        if model_name:
+            payload["model"] = model_name
+        await emit_stream(payload)
+    else:
+        charge_usage({})
+
+
 async def run_parallel_agent(
     *,
     llm: BaseChatModel,
@@ -287,6 +323,7 @@ async def run_parallel_agent(
 
     # ===== ReAct loop =====
     for round_idx in range(max_iters):
+        check_budget()
         # 用 astream 替代 ainvoke, 把 token 经 emit_stream 推给 aiops_service,
         # 让前端在等待期间看到模型正在生成. 工具调用的 tool_calls 也会在
         # accumulated chunk 的最后一帧给出, 和 ainvoke 等价.
@@ -303,7 +340,10 @@ async def run_parallel_agent(
                 if text:
                     await emit_stream({"type": "step_token", "content": text})
         except Exception:
-            # 流式失败, 回退到一次性 ainvoke (保底, 比如 DeepSeek thinking mode 要回传 reasoning_content)
+            # 部分响应可能已计费，兜底调用不能覆盖它的用量。
+            if acc is not None:
+                await _report_usage(acc, round_idx + 1)
+            check_budget()
             acc = await bound_llm.ainvoke(messages)
 
         ai_msg = acc if isinstance(acc, AIMessage) else AIMessage(
@@ -311,30 +351,7 @@ async def run_parallel_agent(
         )
         messages.append(ai_msg)
 
-        # ===== 真实 token 统计 (DeepSeek/DashScope 都通过 stream_usage=True 在末帧给) =====
-        # 失败回退的 ainvoke 也会带 usage_metadata, 一并处理. 拿不到就跳过, 不影响主流程.
-        usage_meta = getattr(ai_msg, "usage_metadata", None) or {}
-        resp_meta = getattr(ai_msg, "response_metadata", None) or {}
-        # DeepSeek 的 prompt_cache_hit_tokens / prompt_cache_miss_tokens 在 raw token_usage 里
-        raw_usage = (resp_meta.get("token_usage") if isinstance(resp_meta, dict) else None) or {}
-        if usage_meta or raw_usage:
-            payload = {
-                "type": "usage",
-                "round": round_idx + 1,
-                "input_tokens": int(usage_meta.get("input_tokens") or raw_usage.get("prompt_tokens") or 0),
-                "output_tokens": int(usage_meta.get("output_tokens") or raw_usage.get("completion_tokens") or 0),
-                "total_tokens": int(usage_meta.get("total_tokens") or raw_usage.get("total_tokens") or 0),
-            }
-            # DeepSeek 缓存命中字段, 没有就置 0
-            cache_hit = raw_usage.get("prompt_cache_hit_tokens")
-            cache_miss = raw_usage.get("prompt_cache_miss_tokens")
-            if cache_hit is not None or cache_miss is not None:
-                payload["cache_hit_tokens"] = int(cache_hit or 0)
-                payload["cache_miss_tokens"] = int(cache_miss or 0)
-            model_name = resp_meta.get("model_name") if isinstance(resp_meta, dict) else None
-            if model_name:
-                payload["model"] = model_name
-            await emit_stream(payload)
+        await _report_usage(ai_msg, round_idx + 1)
 
         raw_calls = getattr(ai_msg, "tool_calls", None) or []
         normalized = [tc for tc in (_normalize_tool_call(c) for c in raw_calls) if tc]

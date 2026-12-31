@@ -27,6 +27,7 @@ from pydantic import BaseModel, Field
 from app.core.llm import get_chat_llm
 from app.core.structured import ainvoke_structured
 from app.runtime.agent_harness import get_agent_harness
+from app.security.reporter import resolve_response_mode
 
 SESSIONS_DIR = Path(__file__).resolve().parents[2] / "data" / "secops_sessions"
 
@@ -102,7 +103,8 @@ class TriageSession:
         self.report = report
         self.verdict = verdict
         self.severity = severity
-        self.response_mode = response_mode
+        # 历史版本在追问时可能只改了严重度，恢复会话也应按当前分级重新计算。
+        self.response_mode = resolve_response_mode(severity)
         self.iocs = iocs or {}
         self.alert_type = alert_type
         # 研判时自评置信度 (校准闭环: 处置登记真值 join 的自评端)
@@ -169,52 +171,43 @@ def create_session(alert_text: str, report: str, verdict: str, severity: str,
                    base_session_id: str = "", confidence: float = 0.0) -> TriageSession:
     """研判完成后创建对话会话 (幂等: 同 base 已存在则返回)."""
     sid = f"dlg-{base_session_id}" if base_session_id else f"dlg-{uuid.uuid4().hex[:12]}"
-    if sid in _sessions:
-        return _sessions[sid]
-    path = SESSIONS_DIR / f"{sid}.json"
-    if path.exists():
-        try:
-            s = TriageSession.from_dict(json.loads(path.read_text(encoding="utf-8")))
-            _sessions[sid] = s
-            return s
-        except Exception:
-            pass
+    existing = get_session(sid)
+    if existing:
+        return existing
     s = TriageSession(sid, alert_text, report, verdict, severity, response_mode,
                       iocs, alert_type, confidence=confidence)
-    _sessions[sid] = s
     s.save()
+    _sessions[sid] = s
     return s
 
 
 def get_session(session_id: str) -> Optional[TriageSession]:
+    path = SESSIONS_DIR / f"{session_id}.json"
+    if not path.is_file():
+        _sessions.pop(session_id, None)
+        return None
     if session_id in _sessions:
         return _sessions[session_id]
-    path = SESSIONS_DIR / f"{session_id}.json"
-    if path.exists():
-        try:
-            s = TriageSession.from_dict(json.loads(path.read_text(encoding="utf-8")))
-            _sessions[session_id] = s
-            return s
-        except Exception as exc:
-            logger.warning(f"[SecDialogue] 会话文件损坏 {session_id}: {exc}")
+    try:
+        s = TriageSession.from_dict(json.loads(path.read_text(encoding="utf-8")))
+        _sessions[session_id] = s
+        return s
+    except Exception as exc:
+        logger.warning(f"[SecDialogue] 会话文件损坏 {session_id}: {exc}")
     return None
 
 
 def delete_session(session_id: str) -> bool:
     """删除单个对话会话 (内存 + 磁盘). 返回是否删除成功."""
-    s = _sessions.pop(session_id, None)
     path = SESSIONS_DIR / f"{session_id}.json"
-    existed = path.exists()
-    if existed:
-        try:
-            path.unlink()
-        except Exception as exc:
-            logger.warning(f"[SecDialogue] 会话文件删除失败 {session_id}: {exc}")
-            return False
-    if s is not None or existed:
-        logger.info(f"[SecDialogue] 会话已删除 {session_id}")
-        return True
-    return False
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        _sessions.pop(session_id, None)
+        return False
+    _sessions.pop(session_id, None)
+    logger.info(f"[SecDialogue] 会话已删除 {session_id}")
+    return True
 
 
 def list_sessions(limit: int = 50) -> List[Dict[str, Any]]:
@@ -317,7 +310,19 @@ async def dialogue_turn(session: TriageSession, user_input: str) -> Dict[str, An
     """处理一轮对话: 记录 → LLM 带全上下文研判 → 更新会话 → 持久化."""
     # 避免较早的回复覆盖已基于新证据更新的判定。
     async with session.turn_lock:
-        return await _dialogue_turn(session, user_input)
+        if get_session(session.session_id) is not session:
+            return {"error": "session_not_found"}
+        result = await _dialogue_turn(session, user_input)
+        return _commit(session, result)
+
+
+def _commit(session: TriageSession, result: dict) -> dict:
+    # 等待模型时，单删或批量清理可能已移除会话。同编号重新创建也不能覆盖。
+    if get_session(session.session_id) is not session:
+        return {"error": "session_not_found"}
+    session.updated_at = time.time()
+    session.save()
+    return result
 
 
 async def _dialogue_turn(session: TriageSession, user_input: str) -> Dict[str, Any]:
@@ -343,30 +348,32 @@ async def _dialogue_turn(session: TriageSession, user_input: str) -> Dict[str, A
             "或继续补充取证材料一并粘贴。"
         )
         session.turns.append(DialogueTurn(role="assistant", content=reply))
-        session.updated_at = time.time()
-        session.save()
         return {"reply": reply, "verdict": session.verdict, "severity": session.severity,
-                "confidence": 0.0, "evidence_used": [], "needs_more_evidence": True,
+                "response_mode": session.response_mode, "confidence": session.confidence,
+                "evidence_used": [], "needs_more_evidence": True,
                 "next_steps": [], "llm_failed": True}
 
     # verdict/severity 白名单归一: 先走别名表, 仍不合法保持原值 (不虚构变更)
     new_verdict = normalize_verdict(update.verdict, fallback=session.verdict)
-    new_severity = update.severity if update.severity in SEVERITIES else session.severity
+    new_severity = update.severity.strip().upper()
+    if new_severity not in SEVERITIES:
+        new_severity = session.severity
 
     verdict_changed = new_verdict != session.verdict
+    severity_changed = new_severity != session.severity
     session.confidence = update.confidence
     session.verdict = new_verdict
     session.severity = new_severity
+    session.response_mode = resolve_response_mode(new_severity)
     session.turns.append(DialogueTurn(role="assistant", content=update.reply))
     session.verdict_updates.append({
         "verdict": new_verdict,
+        "severity": new_severity,
+        "response_mode": session.response_mode,
         "confidence": update.confidence,
         "evidence_used": update.evidence_used,
         "ts": time.time(),
     })
-    session.updated_at = time.time()
-    session.save()
-
     logger.info(
         f"[SecDialogue] {session.session_id} turn={len(session.turns) // 2} "
         f"verdict={new_verdict}{' (变更!)' if verdict_changed else ''} "
@@ -376,6 +383,8 @@ async def _dialogue_turn(session: TriageSession, user_input: str) -> Dict[str, A
         "reply": update.reply,
         "verdict": new_verdict,
         "severity": new_severity,
+        "severity_changed": severity_changed,
+        "response_mode": session.response_mode,
         "confidence": update.confidence,
         "evidence_used": update.evidence_used,
         "needs_more_evidence": update.needs_more_evidence,
@@ -387,15 +396,16 @@ async def _dialogue_turn(session: TriageSession, user_input: str) -> Dict[str, A
 async def close_session(session: TriageSession) -> Dict[str, Any]:
     """结束会话: 有证据贡献时把「对话补充证据 + 最终判定」沉淀为经验入库."""
     async with session.turn_lock:
-        return await _close_session(session)
+        if get_session(session.session_id) is not session:
+            return {"error": "session_not_found"}
+        result = await _close_session(session)
+        return _commit(session, result)
 
 
 async def _close_session(session: TriageSession) -> Dict[str, Any]:
     result = {"consolidated": False, "reason": ""}
     if not session.evidence_contribs:
         result["reason"] = "无补充证据, 无需沉淀"
-        session.updated_at = time.time()
-        session.save()
         return result
 
     try:
@@ -412,8 +422,6 @@ async def _close_session(session: TriageSession) -> Dict[str, Any]:
             session.session_id, session.alert_text, final_report, session.verdict
         )
         result["consolidated"] = True
-        session.updated_at = time.time()
-        session.save()
         return result
     except Exception as exc:
         logger.warning(f"[SecDialogue] 结束沉淀失败 (fail-soft): {exc}")

@@ -143,6 +143,8 @@ def sample(name, **labels):
         ("complete", "SUCCESS"),
         ("action_request", "WAITING_HITL"),
         ("error", "FAILED"),
+        ("partial", "FAILED"),
+        ("budget_exceeded", "FAILED"),
         ("truncated", "FAILED"),
         ("exception", "FAILED"),
         ("empty", "FAILED"),
@@ -193,6 +195,10 @@ async def test_stream_outcome(monkeypatch, end, status):
             yield {"type": end, "data": {"plan": "提议"}}
         if end == "error":
             yield {"type": end, "stage": "diagnosis_failed", "message": marker}
+        elif end == "budget_exceeded":
+            yield {"type": "error", "stage": end, "message": marker}
+        elif end == "partial":
+            yield {"type": "complete", "data": {"outcome": "partial"}}
         elif end != "truncated":
             yield {"type": "complete"}
 
@@ -205,6 +211,10 @@ async def test_stream_outcome(monkeypatch, end, status):
     await alert_worker.run_diagnosis(claim, history.append)
     run = await get_run(claim.run_id)
     assert run.status == status and bool(run.error) == (status == "FAILED")
+    if end == "partial":
+        assert run.error == "partial_diagnosis" and history[0]["report"] == "故障报告"
+    if end == "budget_exceeded":
+        assert run.error == "budget_exceeded"
     assert (run.input_tokens, run.output_tokens, run.total_tokens, run.tool_calls) == (
         100,
         23,

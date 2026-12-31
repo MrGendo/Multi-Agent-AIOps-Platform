@@ -17,6 +17,7 @@ import time
 from typing import Any, Dict, List
 
 import pytest
+from unittest.mock import AsyncMock, Mock
 from langchain_core.messages import AIMessage
 
 import app.agents.critic as critic_mod
@@ -26,6 +27,7 @@ import app.agents.orchestrator as orchestrator_mod
 import app.agents.planner as planner_mod
 import app.agents.remediation_planner as remediation_mod
 import app.agents.replanner as replanner_mod
+import app.services.aiops_service as service
 from app.agents.graph import build_aiops_graph
 from app.agents.merger import MergerOutput
 from app.agents.orchestrator import OrchestratorChoice
@@ -63,6 +65,13 @@ def fanout_e2e(monkeypatch):
     # replanner 直接透传 draft (跳过 pro 合成), 报告不含执行明细 →
     # 断言「丢包/iowait」依赖合成路径. 强制不同名保证走合成 (被 mock).
     from app.config import settings as _settings
+
+    monkeypatch.setattr(orchestrator_mod, "get_vector_store", Mock(
+        return_value=Mock(similarity_search=Mock(return_value=[]))
+    ))
+    monkeypatch.setattr(service, "_graph", None)
+    monkeypatch.setattr(service, "consolidate_diagnosis_report", AsyncMock())
+    monkeypatch.setattr(service.chat_memory, "append_diagnosis_report", AsyncMock())
 
     monkeypatch.setattr(_settings, "agent_report_model", "test-report-model", raising=False)
     monkeypatch.setattr(_settings, "agent_planner_model", "test-decide-model", raising=False)
@@ -153,6 +162,54 @@ def fanout_e2e(monkeypatch):
     monkeypatch.setattr(replanner_mod, "get_chat_llm", lambda **kw: executor_llm)
     executor_mod._agent_cache.clear()
     return {"llm": executor_llm, "merger_inputs": merger_inputs}
+
+
+@pytest.mark.parametrize("failure", ["timeout", "empty", "executor", "replanner", "partial", "merge", "no_skills"])
+async def test_expert_failures_do_not_plan_or_learn(fanout_e2e, monkeypatch, failure):
+    """走真实主图、并行专家子图和 SSE，只替换模型、向量库和写入端。"""
+    marker = "PRIVATE_ERROR_DETAIL"
+    plan = AsyncMock()
+    monkeypatch.setattr(remediation_mod, "ainvoke_structured", plan)
+    synthesize = replanner_mod._synthesize_final_report
+
+    async def unreliable_synthesis(**kwargs):
+        if failure == "empty":
+            return "  "
+        if failure == "timeout" or (failure == "partial" and "丢包" in str(kwargs["past_steps"])):
+            raise TimeoutError(marker)
+        return await synthesize(**kwargs)
+
+    monkeypatch.setattr(replanner_mod, "_synthesize_final_report", unreliable_synthesis)
+    if failure == "no_skills":
+        registry = Mock()
+        registry.names.return_value = []
+        monkeypatch.setattr(orchestrator_mod, "get_skill_registry", lambda: registry)
+    if failure == "executor":
+        monkeypatch.setattr(executor_mod, "run_parallel_agent", AsyncMock(side_effect=TimeoutError(marker)))
+    if failure == "replanner":
+        monkeypatch.setattr(replanner_mod, "ainvoke_structured", AsyncMock(side_effect=TimeoutError(marker)))
+    if failure == "merge":
+        monkeypatch.setattr(merger_mod, "ainvoke_structured", AsyncMock(return_value=MergerOutput(response=" ")))
+
+    events = [e async for e in service.stream_diagnose("网络与主机告警")]
+    assert marker not in str(events)
+    assert not any(e["type"] == "action_request" for e in events)
+    plan.assert_not_called()
+    service.chat_memory.append_diagnosis_report.assert_not_called()
+    service.consolidate_diagnosis_report.assert_not_called()
+    reports = [e for e in events if e["type"] == "report"]
+    if failure in ("partial", "merge"):
+        assert events[-1]["type"] == "complete" and events[-1]["data"]["outcome"] == "partial"
+        assert len(reports) == 1 and reports[0]["stage"] == "partial_diagnosis"
+        text = reports[0]["data"]["report"]
+        assert "iowait" in text
+        if failure == "partial":
+            assert "证据缺口" in text and "_diagnosis" in text and "丢包" not in text
+        else:
+            assert "未融合" in text
+    else:
+        assert not reports and not any(e["type"] == "complete" for e in events)
+        assert events[-1]["type"] == "error" and events[-1]["stage"] == "diagnosis_failed"
 
 
 async def test_multi_expert_fanout_and_merge(fanout_e2e):

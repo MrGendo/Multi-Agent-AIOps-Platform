@@ -5,6 +5,9 @@
 
 from __future__ import annotations
 
+import asyncio
+from unittest.mock import AsyncMock, Mock
+
 import pytest
 
 from app.security.analyst import analyst_node
@@ -17,6 +20,12 @@ from app.security.state import (
     SecCriticDecision,
     SecOpsState,
 )
+
+
+@pytest.fixture(autouse=True)
+def _no_retrieval(monkeypatch):
+    for name in ("build_prior_history_context", "recall_similar_patterns", "recall_mitre_details"):
+        monkeypatch.setattr(f"app.security.analyst.{name}", lambda *_: "")
 
 
 def _base_state(**overrides) -> dict:
@@ -142,18 +151,36 @@ class TestSecCritic:
         assert result["critic_passed"] is False
         assert "不能定罪" in result["critic_feedback"]
 
-    async def test_llm_failure_fail_open(self, monkeypatch):
+    async def test_llm_failure_needs_review(self, monkeypatch):
         async def boom(**kwargs):
             raise RuntimeError("LLM down")
 
         monkeypatch.setattr("app.security.critic.ainvoke_structured", boom)
         state = _base_state(assessment="评估", verdict="suspicious")
         result = await sec_critic_node(state)
-        assert result["critic_passed"] is True  # fail-open
+        assert result["critic_passed"] is False
+        assert result["critic_status"] == "unavailable"
 
-    async def test_no_assessment_passes(self):
+    async def test_no_assessment_needs_review(self):
         result = await sec_critic_node(_base_state())
-        assert result["critic_passed"] is True
+        assert result["critic_passed"] is False
+        assert result["critic_status"] == "unavailable"
+
+    async def test_timeout_cancels_request(self, monkeypatch):
+        cancelled = asyncio.Event()
+
+        async def stalled(**kwargs):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+        monkeypatch.setattr("app.security.critic._AUDIT_TIMEOUT_SECONDS", 0.05)
+        monkeypatch.setattr("app.security.critic.ainvoke_structured", stalled)
+        result = await sec_critic_node(_base_state(assessment="测试"))
+        assert cancelled.is_set()
+        assert result["critic_status"] == "unavailable"
+        assert "超时" in result["critic_feedback"]
 
 
 # ============================================================
@@ -209,6 +236,8 @@ class TestReporter:
         result = await reporter_node(state)
         assert result["verdict"] == "malicious"  # Analyst 产出优先
         assert result["response_mode"] == "human_approval"  # severity=HIGH 硬规则
+        assert "**Verdict**: malicious" in result["fact_sheet"]
+        assert "benign" not in result["fact_sheet"]
 
     async def test_llm_failure_rule_template(self, monkeypatch):
         async def boom(**kwargs):
@@ -369,7 +398,8 @@ class TestSecOpsGraph:
         assert analyst_calls["n"] == 2
         assert result["verdict"] == "suspicious"
 
-    async def test_critic_reject_retries_analyst_once(self, monkeypatch):
+    @pytest.mark.parametrize("second_pass", [True, False])
+    async def test_critic_reject_retries_analyst_once(self, monkeypatch, second_pass):
         """Critic 驳回 → analyst 重研判一次; 再驳回也必须进 reporter (不死循环)."""
         from app.security import graph as g
 
@@ -386,30 +416,58 @@ class TestSecOpsGraph:
 
         async def fake_analyst(state):
             analyst_calls["n"] += 1
+            if analyst_calls["n"] == 2:
+                assert state["critic_feedback"] == "证据不足"
             return {"assessment": "评估", "confidence": 0.9, "verdict": "malicious",
                     "verdict_reason": "x", "mitre_techniques": [],
-                    "investigation_pending": False, "loop_count": 0,
-                    "critic_retry_count": analyst_calls["n"] - 1}
+                    "investigation_pending": False, "loop_count": 0}
 
         critic_calls = {"n": 0}
 
-        async def fake_critic(state):
+        async def review(**kwargs):
             critic_calls["n"] += 1
-            return {"critic_passed": False, "critic_feedback": "证据不足"}  # 永远驳回
-
-        async def fake_reporter(state):
-            return {"fact_sheet": "# 报告", "verdict": "malicious", "severity": "HIGH",
-                    "response_mode": "human_approval", "response_actions": []}
+            if second_pass and critic_calls["n"] == 2:
+                return SecCriticDecision(is_passed=True)
+            return SecCriticDecision(is_passed=False, feedback="证据不足")
 
         monkeypatch.setattr(g, "triage_node", fake_triage)
         monkeypatch.setattr(g, "scout_node", fake_scout)
         monkeypatch.setattr(g, "analyst_node", fake_analyst)
-        monkeypatch.setattr(g, "sec_critic_node", fake_critic)
-        monkeypatch.setattr(g, "reporter_node", fake_reporter)
+        monkeypatch.setattr("app.security.critic.ainvoke_structured", review)
+        monkeypatch.setattr("app.security.reporter.ainvoke_structured", AsyncMock(side_effect=TimeoutError))
 
         graph = g.build_secops_graph()
         result = await graph.ainvoke({"input": "攻击"}, config={})
         # analyst 跑 2 次 (原始 + 1 次重试), critic 跑 2 次, 然后强制进 reporter
         assert analyst_calls["n"] == 2
         assert critic_calls["n"] == 2
-        assert result["fact_sheet"] == "# 报告"
+        assert result["critic_retry_count"] == 1
+        assert result["critic_status"] == ("passed" if second_pass else "rejected")
+        assert result["needs_review"] is not second_pass
+        assert ("需要人工复核" in result["fact_sheet"]) is not second_pass
+
+    async def test_unavailable_critic_reports_once_without_learning(self, monkeypatch):
+        from app.security import graph, service
+
+        analyst = AsyncMock(return_value={"assessment": "待复核", "confidence": 0.9, "verdict": "suspicious"})
+        learn = AsyncMock()
+        sheet = FactSheet(summary="摘要", severity="LOW", verdict="benign")
+        monkeypatch.setattr(service, "classify_domain", AsyncMock(return_value={"domain": "security"}))
+        monkeypatch.setattr(graph, "triage_node", AsyncMock(return_value={"severity": "MEDIUM"}))
+        monkeypatch.setattr(graph, "scout_node", AsyncMock(return_value={"iocs": {}}))
+        monkeypatch.setattr(graph, "analyst_node", analyst)
+        monkeypatch.setattr("app.security.critic.ainvoke_structured", AsyncMock(side_effect=TimeoutError))
+        monkeypatch.setattr("app.security.reporter.ainvoke_structured", AsyncMock(return_value=sheet))
+        monkeypatch.setattr("app.security.dialogue.create_session", Mock())
+        monkeypatch.setattr("app.security.consolidation.consolidate_triage_report", learn)
+
+        events = [event async for event in service.stream_triage("测试")]
+        assert [e["stage"] for e in events if e["type"] == "critic"] == ["critic_unavailable"]
+        analyst.assert_awaited_once()
+        learn.assert_not_called()
+        for kind in ("report", "complete"):
+            data, = [e["data"] for e in events if e["type"] == kind]
+            assert data["critic_status"] == "unavailable"
+            assert data["needs_review"] and data["verdict"] == "suspicious"
+            if kind == "report":
+                assert "需要人工复核" in data["report"]

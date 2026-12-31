@@ -114,9 +114,9 @@ def test_score_all_agree():
     assert r["agree_rate"] == 1.0 and r["grade"] == "PASS" and not r["flips"]
 
 
-def test_score_equiv_group_not_flip():
+def test_score_keeps_final_verdicts_distinct():
     r = score_replay([{"query": "a", "expected": "suspicious", "actual": "inconclusive"}])
-    assert r["agree_rate"] == 1.0  # 同组视为一致
+    assert r["agree_rate"] == 0.0 and len(r["flips"]) == 1
 
 
 def test_score_real_flip_counts():
@@ -129,8 +129,10 @@ def test_score_real_flip_counts():
 
 
 def test_score_grade_thresholds():
-    assert score_replay([])["grade"] if False else True  # noqa: B011
-    r_warn = score_replay([{"query": str(i), "expected": "m", "actual": "b"} for i in range(4)])
-    assert r_warn["grade"] == "FAIL"
-    r_pass = score_replay([{"query": str(i), "expected": "m", "actual": "m"} for i in range(4)])
-    assert r_pass["grade"] == "PASS"
+    assert score_replay([])["grade"] == "NO_DATA"
+    good = {"expected": "malicious", "actual": "malicious"}
+    flip = {"expected": "malicious", "actual": "benign"}
+    assert score_replay([good] * 3 + [flip])["grade"] == "WARN"
+    assert score_replay([good] * 9 + [flip])["grade"] == "PASS"
+    invalid = score_replay([good] * 9 + [{"expected": "skip", "actual": "skip"}])
+    assert invalid["errors"] == 1 and invalid["grade"] == "FAIL"

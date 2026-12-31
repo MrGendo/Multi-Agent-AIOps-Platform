@@ -15,6 +15,8 @@ severity 映射:
 
 from __future__ import annotations
 
+import hashlib
+import json
 from typing import Any, Dict, Optional
 
 
@@ -127,16 +129,24 @@ def _adapt_falco(ev: Dict[str, Any]) -> "Any":
     """Falco webhook 输出 -> 统一 payload."""
     output = str(ev.get("output") or "")
     fields = ev.get("output_fields") or {}
-    src_ip = str(fields.get("fd.sip") or fields.get("connection.sip") or "") or ""
+    host = str(fields.get("host.name") or ev.get("hostname") or "")
+    src_ip = str(fields.get("fd.sip") or fields.get("connection.sip") or "")
+    priority = str(ev.get("priority") or "").strip().lower()
+    # 重发只合并同一资产上的同一事件。没有设备事件 ID 时保留原始时间和完整字段，
+    # 避免截断后的相同描述吞掉另一条告警。优先级变化必须重新研判。
+    event_id = ev.get("event_id") or ev.get("id") or fields.get("evt.id")
+    identity = [ev.get("source"), host, ev.get("rule"), priority, src_ip,
+                event_id or [ev.get("time"), fields, output]]
+    encoded = json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
     return _payload_cls()(
         source="falco",
-        severity=_falco_severity(str(ev.get("priority") or "")),
+        severity=_falco_severity(priority),
         rule=str(ev.get("rule") or "Falco rule"),
         description=output[:800],
         src_ip=src_ip,
         dst_ip="",
-        agent=str(fields.get("host.name") or "") or "",
-        fingerprint=f"falco-{ev.get('rule', '')}",
+        agent=host,
+        fingerprint="falco-" + hashlib.sha256(encoded).hexdigest(),
     )
 
 

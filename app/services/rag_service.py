@@ -18,6 +18,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from loguru import logger
 
 from app.agents.stream_sink import set_sink
+from app.runtime.budget import budgeted_stream, charge_usage, check_budget
 from app.config import settings
 from app.core.web_search import get_provider as get_web_search_provider
 from app.core.llm import get_chat_llm
@@ -75,6 +76,7 @@ def _supports_thinking(model_name: str) -> bool:
     return any(tag in name for tag in ("qwen3", "qwen-plus", "qwen-max-latest", "qwq", "qvq"))
 
 
+@budgeted_stream
 async def stream_chat(
     question: str,
     *,
@@ -393,7 +395,9 @@ async def stream_chat(
             HumanMessage(content=user_prompt),
         ]
         try:
+            check_budget()
             async for chunk in llm.astream(messages):
+                check_budget()
                 ak = getattr(chunk, "additional_kwargs", None)
                 reasoning = ak.get("reasoning_content") if isinstance(ak, dict) else None
                 if reasoning:
@@ -409,6 +413,8 @@ async def stream_chat(
                     total_tokens  = max(total_tokens,  int(um.get("total_tokens")  or 0))
             if total_tokens == 0:
                 total_tokens = input_tokens + output_tokens
+            charge_usage(dict(input_tokens=input_tokens, output_tokens=output_tokens,
+                              total_tokens=total_tokens))
         except Exception as e:
             logger.error(f"[rag] LLM 调用失败: {type(e).__name__}")
             yield {"type": "error", "message": "模型调用失败，请稍后重试"}

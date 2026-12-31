@@ -218,7 +218,13 @@ def save_session(session: CorrelationSession) -> None:
     """会话落盘 data/secops_correlation/{cid}.json."""
     _ensure_dir()
     path = CORRELATION_DIR / f"{session.cid}.json"
-    path.write_text(json.dumps(_to_dict(session), ensure_ascii=False, indent=1), encoding="utf-8")
+    # 同目录原子替换，磁盘写满时仍可读取上一次完整会话并重试。
+    temp = path.with_suffix(f".{uuid4().hex}.tmp")
+    try:
+        temp.write_text(json.dumps(_to_dict(session), ensure_ascii=False, indent=1), encoding="utf-8")
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 # 进程内注册表 (热会话不重复读盘)
@@ -234,41 +240,40 @@ def create_session(cid: str = "") -> CorrelationSession:
     """未指定编号时创建新会话，仍然接受已有编号。"""
     real_cid = cid or new_cid()
     session = CorrelationSession(cid=real_cid, created_at=_now_iso())
-    _sessions[real_cid] = session
     save_session(session)
+    _sessions[real_cid] = session
     logger.info(f"[Correlation] 新建会话 {real_cid}")
     return session
 
 
 def get_session(cid: str) -> Optional[CorrelationSession]:
     """取会话: 先进程内注册表, 再磁盘 (不存在返回 None)."""
+    path = CORRELATION_DIR / f"{cid}.json"
+    if not path.is_file():
+        _sessions.pop(cid, None)
+        return None
     if cid in _sessions:
         return _sessions[cid]
-    path = CORRELATION_DIR / f"{cid}.json"
-    if path.exists():
-        try:
-            session = _from_dict(json.loads(path.read_text(encoding="utf-8")))
-            _sessions[cid] = session
-            return session
-        except Exception as exc:
-            logger.warning(f"[Correlation] 会话文件损坏 {cid}: {exc}")
+    try:
+        session = _from_dict(json.loads(path.read_text(encoding="utf-8")))
+        _sessions[cid] = session
+        return session
+    except Exception as exc:
+        logger.warning(f"[Correlation] 会话文件损坏 {cid}: {exc}")
     return None
 
 
 def delete_session(cid: str) -> bool:
     """删除关联会话 (内存 + 磁盘). 返回是否删除成功."""
-    _sessions.pop(cid, None)
     path = CORRELATION_DIR / f"{cid}.json"
-    existed = path.exists()
-    if existed:
-        try:
-            path.unlink()
-        except Exception as exc:
-            logger.warning(f"[Correlation] 会话文件删除失败 {cid}: {exc}")
-            return False
-    if existed:
-        logger.info(f"[Correlation] 会话已删除 {cid}")
-    return existed
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        _sessions.pop(cid, None)
+        return False
+    _sessions.pop(cid, None)
+    logger.info(f"[Correlation] 会话已删除 {cid}")
+    return True
 
 
 def list_sessions(limit: int = 20) -> List[Dict[str, Any]]:
@@ -514,6 +519,13 @@ def _normalize_answer(answer: CorrelationAnswer, cid: str) -> dict:
     }
 
 
+async def _missing_session(cid: str, emit: Optional[EmitFn]) -> dict:
+    error = {"cid": cid, "error": "session_not_found", "message": f"关联会话不存在: {cid}"}
+    if emit is not None:
+        await emit("corr_error", error)
+    return error
+
+
 async def correlation_turn(cid: str, user_input: str, *, emit: Optional[EmitFn] = None, model: str = "") -> dict:
     """处理一轮关联研判对话, 返回 answer dict (spec 契约签名).
 
@@ -524,6 +536,8 @@ async def correlation_turn(cid: str, user_input: str, *, emit: Optional[EmitFn] 
         session = create_session(cid)
     # 同一会话的追加和出报告共用锁，生成报告期间不能静默混入未分析的告警。
     async with session.turn_lock:
+        if get_session(session.cid) is not session:
+            return await _missing_session(session.cid, emit)
         return await _correlation_turn(session, user_input, emit, model)
 
 
@@ -600,6 +614,9 @@ async def _correlation_turn(
         }
 
     # ⑤ 写 CorrTurn + 持久化
+    # 模型调用期间会话可能已删除或同编号重建，禁止旧任务写回。
+    if get_session(cid) is not session:
+        return await _missing_session(cid, emit)
     session.turns.append(CorrTurn(
         role="assistant",
         content=answer_dict.get("summary", ""),
@@ -653,11 +670,10 @@ async def generate_correlation_report(cid: str, *, emit: Optional[EmitFn] = None
     """
     session = get_session(cid)
     if session is None:
-        if emit is not None:
-            await emit("corr_error", {"cid": cid, "message": f"关联会话不存在: {cid}"})
-        return {"cid": cid, "error": "session_not_found",
-                "message": f"关联会话不存在: {cid}"}
+        return await _missing_session(cid, emit)
     async with session.turn_lock:
+        if get_session(cid) is not session:
+            return await _missing_session(cid, emit)
         return await _generate_report(session, emit, model)
 
 
@@ -700,6 +716,8 @@ async def _generate_report(session: CorrelationSession, emit: Optional[EmitFn], 
         }
 
     # 失败时仍允许在原会话上补充证据或重试，不能把兜底提示当成最终报告。
+    if get_session(cid) is not session:
+        return await _missing_session(cid, emit)
     if report_dict.get("llm_failed"):
         if emit is not None:
             await emit("corr_error", {"cid": cid, "message": report_dict["conclusion"]})

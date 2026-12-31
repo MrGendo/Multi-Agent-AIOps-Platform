@@ -57,15 +57,18 @@ class PlanExecuteState(TypedDict, total=False):
     precheck_status: str                                   # 预检结果: verified/refuted/unverifiable
     plan: List[str]
     past_steps: Annotated[List[Tuple[str, str]], operator.add]
+    probe_steps: Annotated[List[Tuple[str, str]], operator.add]  # 从工具消息提取的网络探测结论
     response: str
     expert_reports: Annotated[List[str], operator.add]     # 主图使用: 各专家的结论合并
+    expert_failures: Annotated[List[str], operator.add]    # 只汇总缺失报告的专家名，不把异常文本混入证据
+    diagnosis_partial: bool                               # 仅供人工参考，禁止规划和学习
     iteration: int
     permission_mode: str
     transition_history: Annotated[List[StateTransition], operator.add]
     inside_fork: bool
     
     # ===== Critic (Phase 5) =====
-    critic_passed: bool                                    # 评审是否通过
+    critic_passed: bool | None                             # None 表示未完成校验
     critic_feedback: str                                   # 驳回意见
     
     # ===== Skill reroute (Supervisor + Handoff 保守版) =====

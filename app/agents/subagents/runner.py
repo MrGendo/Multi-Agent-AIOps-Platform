@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field
 
 from app.agents.subagents import SUBAGENTS, SubagentDefinition
 from app.core.llm import get_chat_llm
+from app.runtime.budget import invoke_model
 from app.runtime.permissions import PermissionDecision
 from app.runtime.tool_runner import run_parallel_agent
 
@@ -80,7 +81,8 @@ async def _run_subagent(sub: SubagentDefinition, task: str) -> str:
             # report_writer 没工具, run_parallel_agent 要求 tools 非空
             # 直接调 LLM 跑一轮
             llm = get_chat_llm(temperature=0.2)
-            ai_msg = await llm.ainvoke(
+            ai_msg = await invoke_model(
+                llm,
                 [
                     {"role": "system", "content": sub.system_prompt},
                     {"role": "user", "content": task},

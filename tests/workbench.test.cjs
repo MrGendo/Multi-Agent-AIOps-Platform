@@ -57,6 +57,16 @@ test("处置规划出错，已生成的诊断报告仍可阅读", async () => {
     assert.match(await text("aiops-report"), /依赖服务/);
 });
 
+test("诊断不完整时保留报告并提示人工复核", async () => {
+    await stub("aiops/diagnose", report, event("complete", { outcome: "partial" }));
+    await page.fill("#aiops-query", "部分数据缺失");
+    await click("aiops-start");
+    await ready("aiops-start");
+    assert.equal(await text("aiops-status"), "诊断不完整，请人工复核");
+    assert.match(await text("aiops-report"), /订单延迟/);
+    assert.equal(await page.locator(".hitl-actions button").count(), 0);
+});
+
 test("流提前结束，报告和审批状态都不能被确认", async () => {
     await stub("aiops/diagnose", report, plan);
     await page.fill("#aiops-query", "本地合成演练");
@@ -162,6 +172,73 @@ test("截图研判解析标准换行，切回单条仍有原报告和置信度",
     await page.route("**/img-test/disposition", r => r.fulfill({ json: { recorded: true, session_id: "img-test" } }));
     await page.locator("#secops-disposition button").first().click();
     await page.getByText(/已登记/).waitFor();
+});
+
+test("补证仅变更严重度时，文字和图片均同步响应模式并保留审计提示", async () => {
+    await tab("secops");
+    const initial = { verdict: "suspicious", severity: "LOW", response_mode: "observe",
+        confidence: 0.55, needs_review: true, critic_status: "unavailable" };
+    await stub("secops/triage", event("start", { session_id: "sample" }),
+        { ...event("critic", initial), stage: "critic_unavailable" },
+        event("report", { ...initial, report: "初步报告" }),
+        event("complete", { ...initial, dialogue_session_id: "dlg-sample" }));
+    await page.fill("#secops-query", "合成告警");
+    await click("secops-start");
+    await ready("secops-start");
+    assert.match(await text("secops-status"), /审计未完成，需要人工复核/);
+    assert.doesNotMatch(await text("secops-findings"), /审计通过/);
+    assert.match(await text("secops-mode"), /LOW.*仅观察/);
+    const updated = { verdict: "suspicious", severity_changed: true,
+        severity: "HIGH", response_mode: "human_approval", confidence: 0.9, reply: "已补证" };
+    await page.route("**/secops/dialogue/dlg-sample", r => r.fulfill({ json: updated }));
+    await page.fill("#secops-dlg-input", "补充证据");
+    await click("secops-dlg-send");
+    await page.locator("#secops-mode").getByText(/HIGH.*需人工审批/).waitFor();
+    assert.match(await text("secops-dlg-messages"), /判定更新.*需人工审批/);
+    await page.route("**/dlg-sample/image", r => r.fulfill({ json: {
+        ...updated, severity: "MEDIUM", response_mode: "recommend", extraction: "截图文字",
+    } }));
+    await page.setInputFiles("#secops-dlg-img-input", {
+        name: "test.png", mimeType: "image/png", buffer: Buffer.from("离线占位"),
+    });
+    await page.locator("#secops-mode").getByText(/MEDIUM.*建议处置/).waitFor();
+    assert.match(await text("secops-dlg-messages"), /截图文字/);
+    assert.match(await text("secops-status"), /人工复核/);
+});
+
+test("处置回执丢失后重试复用编号，提交中禁止重复操作，改判使用新编号", async () => {
+    await tab("secops");
+    await stub("secops/triage", event("start", { session_id: "sample" }),
+        event("report", { report: "合成报告" }), done);
+    await page.fill("#secops-query", "合成告警");
+    await click("secops-start");
+    await ready("secops-start");
+    const attempts = [];
+    let release;
+    const paused = new Promise(resolve => { release = resolve; });
+    await page.route("**/sample/disposition", async route => {
+        const body = route.request().postDataJSON();
+        attempts.push(body);
+        if (attempts.length === 1) {
+            await paused;
+            return route.abort();
+        }
+        return route.fulfill({ json: { session_id: "sample", recorded: true, request_id: body.request_id,
+            disposition: { action: body.action } } });
+    });
+    const buttons = page.locator("#secops-disposition button");
+    await buttons.first().click();
+    assert.equal(await page.locator("#secops-disposition button:enabled").count(), 0);
+    release();
+    await page.getByText(/登记结果未确认/).waitFor();
+    await buttons.first().click();
+    await page.getByText(/已登记: 已处置/).waitFor();
+    await buttons.nth(1).click();
+    await page.getByText(/已登记: 误报/).waitFor();
+    assert.equal(attempts.length, 3);
+    assert.ok(attempts[0].request_id);
+    assert.deepEqual(attempts[0], attempts[1]);
+    assert.notEqual(attempts[0].request_id, attempts[2].request_id);
 });
 
 test("关联研判用真实扁平事件追加第二条并生成报告，可另开事件", async () => {
@@ -336,12 +413,14 @@ test("切换到历史会话不沿用刚完成的报告、置信度和登记按�
     } }));
     await page.route("**/secops/dialogue/dlg-old", r => r.fulfill({ json: {
         report: "先前报告", confidence: 0.49, verdict: "suspicious",
+        severity: "CRITICAL", response_mode: "human_approval",
     } }));
     await click("secops-history-refresh");
     await page.locator(".history-item").click();
     await page.locator("#secops-report").getByText("先前报告").waitFor();
     assert.doesNotMatch(await text("secops-report"), /新报告/);
     assert.match(await text("secops-confidence"), /49%/);
+    assert.match(await text("secops-mode"), /CRITICAL.*需人工审批/);
     assert.ok(await page.isHidden("#secops-disposition"));
 });
 
