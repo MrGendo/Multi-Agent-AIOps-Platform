@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import asyncio
+from typing import List
+
 from loguru import logger
 from pydantic import BaseModel, Field
 
 from app.agents.state import PlanExecuteState
 from app.core.llm import get_chat_llm
 from app.core.structured import ainvoke_structured
+from app.core.vector_store import get_vector_store
 from app.runtime.agent_harness import get_agent_harness
 from app.runtime.transitions import (
     ROUTER_FALLBACK_GENERIC,
@@ -14,10 +18,9 @@ from app.runtime.transitions import (
     ROUTER_OUT_OF_SCOPE,
     make_transition,
 )
+from app.services.consolidation_worker import recall_references
 from app.skills.registry import GENERIC_SKILL_NAME, get_skill_registry
-from app.core.vector_store import get_vector_store
 
-from typing import List
 
 class OrchestratorChoice(BaseModel):
     is_oncall: bool = Field(default=True, description="用户输入是否属于 OnCall/运维诊断范围")
@@ -113,15 +116,12 @@ async def orchestrator_node(state: PlanExecuteState) -> PlanExecuteState:
     # 获取经验库上下文
     experience_context = ""
     try:
-        vs = get_vector_store()
-        # 提取 top 2 相关的历史经验
-        docs = vs.similarity_search(user_input, k=2, expr="source == 'experience_db'")
-        if docs:
-            experience_context = "\n\n---\n\n".join([d.page_content for d in docs])
-            logger.info(f"[Orchestrator] 成功检索到 {len(docs)} 条相关历史经验")
-    except Exception as e:
-        logger.warning(f"[Orchestrator] 检索经验库失败: {e}")
-        
+        experience_context = await asyncio.to_thread(
+            lambda: recall_references(get_vector_store(), user_input)
+        )
+    except Exception as exc:
+        logger.warning(f"[Orchestrator] 检索历史参考失败 ({type(exc).__name__})")
+
     llm = get_chat_llm(model=router_model, temperature=0, timeout=30, max_retries=1)
     messages = harness.build_skill_router_messages(
         menu=registry.to_router_menu(),

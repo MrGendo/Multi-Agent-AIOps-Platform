@@ -31,6 +31,7 @@ from app.runtime.transitions import (
     make_transition,
 )
 from app.agents.state import PlanExecuteState
+from app.agents.evidence import collect_evidence
 from app.agents.negative_evidence import collect_probe_results
 from app.agents.stream_sink import emit as emit_stream, set_step
 from app.core.llm import get_chat_llm
@@ -131,6 +132,7 @@ async def execute_node(state: PlanExecuteState) -> PlanExecuteState:
         logger.warning(f"[transition] node=executor reason={EXECUTOR_MAX_STEPS} detail=iteration={iteration}")
         return {
             "past_steps": [(current_step, "[超过最大步数, 强制中止本步]")],
+            "step_evidence": [],
             "iteration": iteration,
             "transition_history": [
                 make_transition("executor", EXECUTOR_MAX_STEPS, f"iteration={iteration}"),
@@ -154,6 +156,7 @@ async def execute_node(state: PlanExecuteState) -> PlanExecuteState:
     transition_reason = EXECUTOR_OK
     transition_detail = f"iter={iteration}/{total_steps}"
     probes = ""
+    evidence = []
     try:
         if runner_mode == "parallel":
             llm, parallel_tools = executor
@@ -174,6 +177,7 @@ async def execute_node(state: PlanExecuteState) -> PlanExecuteState:
         last_msg = result["messages"][-1]
         answer = _extract_text_content(last_msg)
         probes = collect_probe_results(result["messages"])
+        evidence = collect_evidence(result["messages"], selected_skill_name, iteration)
     except Exception as e:
         answer = f"[执行失败: {type(e).__name__}]"
         transition_reason = EXECUTOR_TOOL_ERROR
@@ -196,6 +200,7 @@ async def execute_node(state: PlanExecuteState) -> PlanExecuteState:
     return {
         "past_steps": [(current_step, answer)],
         "probe_steps": [(current_step, probes)] if probes else [],
+        "step_evidence": evidence,
         "iteration": iteration,
         "selected_skill": selected_skill_name,  # 回写: aiops_service 转 step_complete 事件时带上专家归属
         "critic_feedback": "", # 清空之前的驳回意见，避免无限循环时带错

@@ -530,3 +530,96 @@ test("窄屏可见六个工作区，不需要整页左右滚动", async () => {
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 360, name);
     }
 });
+
+const evidenceReport = event("report", { ...report.data, analysis: {
+    status: "conflicted",
+    hypotheses: [
+        { title: "连接中断", support: ["E1"], against: ["E2"], status: "contested", next_check: "核对端口" },
+        { title: "队列积压", support: [], against: [], status: "unverified" },
+    ],
+    evidence: [
+        { id: "E1", skill: "network", step: 1, tool: "check_port", target: "a",
+            status: "ok", signal: "abnormal", summary: "连接被拒绝" },
+        { id: "E2", skill: "network", step: 2, tool: "check_port", target: "a",
+            status: "ok", signal: "healthy", summary: "连接已建立" },
+    ],
+    conflicts: [{ ids: ["E1", "E2"], resolved: false }],
+    follow_up: { status: "performed", skill: "network" },
+} });
+
+test("诊断按后端顺序列出假设，支持键盘跳到本轮反证和冲突观测", async () => {
+    await stub("aiops/diagnose", evidenceReport, event("complete", { outcome: "partial" }));
+    await page.fill("#aiops-query", "合成诊断");
+    await click("aiops-start");
+    await ready("aiops-start");
+    const panel = page.locator(".diagnosis-analysis");
+    assert.match(await panel.innerText(), /存在冲突/);
+    assert.equal(await panel.locator(".observation:visible").count(), 0);
+    await panel.locator("summary").click();
+    assert.match(await panel.innerText(), /已补查 · network/);
+    assert.match(await panel.innerText(), /核对端口/);
+    assert.deepEqual(await panel.locator("h3").allTextContents(), ["1. 连接中断 · 有争议", "2. 队列积压 · 待验证"]);
+    await panel.getByRole("button", { name: "查看反证 E2" }).press("Enter");
+    assert.match(await panel.locator(".observation:focus").innerText(), /连接已建立/);
+    await panel.getByRole("button", { name: "查看未解决冲突 E1" }).click();
+    assert.match(await panel.locator(".observation:focus").innerText(), /连接被拒绝/);
+});
+
+test("空证据报告标记为证据不足，不生成可点击的假设引用", async () => {
+    await stub("aiops/diagnose", event("report", { ...report.data, analysis: {
+        status: "insufficient", evidence: [], hypotheses: [], conflicts: [],
+        follow_up: { status: "not_needed" },
+    } }), done);
+    await page.fill("#aiops-query", "观测未返回");
+    await click("aiops-start");
+    await ready("aiops-start");
+    const panel = page.locator(".diagnosis-analysis");
+    assert.match(await panel.innerText(), /证据不足/);
+    await panel.locator("summary").click();
+    assert.match(await panel.innerText(), /补充现场观测/);
+    assert.equal(await panel.locator("button").count(), 0);
+});
+
+test("窄屏下转义不可信证据，换行长文本，下一次诊断失败时清除旧证据", async () => {
+    await page.setViewportSize({ width: 360, height: 800 });
+    const unsafe = '<img src=x onerror="throw Error(1)">';
+    const first = event("report", { ...report.data, analysis: {
+        status: "insufficient",
+        hypotheses: [{ title: unsafe, support: ["unknown", "E3"] }],
+        evidence: [{ id: "E3", summary: unsafe, target: "a".repeat(300), status: "failed" }],
+        follow_up: { status: "failed" },
+    } });
+    const replies = [stream(first, failure), stream(failure)];
+    await page.route("**/aiops/diagnose", route => route.fulfill(reply(replies.shift())));
+    await page.fill("#aiops-query", "合成诊断");
+    await click("aiops-start");
+    await ready("aiops-start");
+    const panel = page.locator(".diagnosis-analysis");
+    await panel.locator("summary").click();
+    assert.match(await panel.innerText(), /补查失败/);
+    assert.match(await panel.innerText(), /引用未匹配/);
+    assert.ok((await panel.innerText()).includes(unsafe));
+    assert.equal(await panel.locator("img").count(), 0);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 360);
+    await click("aiops-start");
+    await ready("aiops-start");
+    assert.equal(await panel.count(), 0);
+    assert.match(await text("aiops-status"), /失败/);
+});
+
+test("审批结果不丢失原证据，下一轮无分析字段时兼容旧报告", async () => {
+    const replies = [stream(evidenceReport, plan, waiting),
+        stream(report, event("complete", { outcome: "declined" })), stream(report, done)];
+    await page.route("**/aiops/diagnose", route => route.fulfill(reply(replies.shift())));
+    await page.fill("#aiops-query", "合成诊断");
+    await click("aiops-start");
+    await page.locator(".diagnosis-analysis summary").click();
+    await page.locator(".btn-deny").click();
+    await ready("aiops-start");
+    assert.match(await text("aiops-status"), /已拒绝/);
+    assert.equal(await page.locator(".observation:visible").count(), 2);
+    await click("aiops-start");
+    await ready("aiops-start");
+    assert.equal(await page.locator(".diagnosis-analysis").count(), 0);
+    assert.match(await text("aiops-report"), /订单延迟/);
+});

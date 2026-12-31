@@ -4,6 +4,7 @@ from loguru import logger
 from pydantic import BaseModel, Field
 
 from app.agents.state import PlanExecuteState
+from app.agents.verification import render_findings
 from app.core.llm import get_chat_llm
 from app.core.structured import ainvoke_structured
 from app.runtime.agent_harness import get_agent_harness
@@ -15,7 +16,9 @@ class RemediationPlan(BaseModel):
 async def remediation_planner_node(state: PlanExecuteState) -> PlanExecuteState:
     """评估诊断报告，如果存在建议的自愈操作，则生成修复计划。"""
     user_input = state.get("input", "")
-    response = state.get("response", "")
+    analysis = state.get("analysis")
+    # 仅向规划器传入服务端核对过的观测和假设，专家自由文本不构成处置依据。
+    response = render_findings(analysis) if analysis and analysis["status"] == "supported" else ""
     
     logger.info("[RemediationPlanner] 开始评估修复方案...")
     

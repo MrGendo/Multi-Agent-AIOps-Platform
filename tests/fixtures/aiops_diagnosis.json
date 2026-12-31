@@ -1,0 +1,478 @@
+[
+  {
+    "name": "本机 CPU 超过阈值，其余观测正常",
+    "probes": [
+      {
+        "tool": "get_local_cpu_memory",
+        "args": {},
+        "result": "## 本机 CPU / 内存\n\n- CPU 总使用率: 91.5%\n- 每核心 CPU: [91.5]\n- 内存使用率: 31%"
+      },
+      {
+        "tool": "dns_lookup",
+        "args": {
+          "domain": "api.example"
+        },
+        "result": "## DNS Lookup api.example\n- IPs: ['192.0.2.10']\n- elapsed: 2 ms"
+      }
+    ],
+    "expected": "cpu_percent"
+  },
+  {
+    "name": "本机内存超过阈值",
+    "probes": [
+      {
+        "tool": "get_local_cpu_memory",
+        "args": {},
+        "result": "## 本机 CPU / 内存\n\n- CPU 总使用率: 35%\n- 每核心 CPU: [35]\n- 内存使用率: 92%"
+      }
+    ],
+    "expected": "memory_percent"
+  },
+  {
+    "name": "同一次采样中 CPU 和内存同时偏高",
+    "probes": [
+      {
+        "tool": "get_local_cpu_memory",
+        "args": {},
+        "result": "## 本机 CPU / 内存\n\n- CPU 总使用率: 94%\n- 每核心 CPU: [94]\n- 内存使用率: 92%"
+      }
+    ],
+    "expected": "host_pressure"
+  },
+  {
+    "name": "一个分区空间不足，另一分区正常",
+    "probes": [
+      {
+        "tool": "get_local_disk_usage",
+        "args": {},
+        "result": "## 本机磁盘使用情况\n\n| 设备 | 挂载点 | 文件系统 | 已用 | 可用 | 总量 | 使用率 |\n|---|---|---|---:|---:|---:|---:|\n| demo-a | /a | ext4 | 20GB | 80GB | 100GB | 20% |\n| demo-b | /b | ext4 | 95GB | 5GB | 100GB | 95% |"
+      }
+    ],
+    "expected": "disk_percent"
+  },
+  {
+    "name": "四次 ICMP 探测丢失一个包",
+    "probes": [
+      {
+        "tool": "ping_host",
+        "args": {
+          "host": "api.example",
+          "count": 4
+        },
+        "result": "## ping api.example (count=4)\n\n```\n4 packets transmitted, 3 received, 25% packet loss\n```"
+      }
+    ],
+    "expected": "packet_loss"
+  },
+  {
+    "name": "域名解析正常，端口拒绝连接",
+    "probes": [
+      {
+        "tool": "dns_lookup",
+        "args": {
+          "domain": "api.example"
+        },
+        "result": "## DNS Lookup api.example\n- IPs: ['192.0.2.10']\n- elapsed: 2 ms"
+      },
+      {
+        "tool": "check_port",
+        "args": {
+          "host": "api.example",
+          "port": 443
+        },
+        "result": "## Port api.example:443\n- **不可达** (连接被拒绝, 端口未监听)"
+      }
+    ],
+    "expected": "tcp_connectivity"
+  },
+  {
+    "name": "域名不存在",
+    "probes": [
+      {
+        "tool": "dns_lookup",
+        "args": {
+          "domain": "api.example"
+        },
+        "result": "[失败] api.example DNS 解析失败: [Errno -2] Name or service not known"
+      }
+    ],
+    "expected": "dns_resolution"
+  },
+  {
+    "name": "TCP 已连通，应用健康检查返回 503",
+    "probes": [
+      {
+        "tool": "check_port",
+        "args": {
+          "host": "api.example",
+          "port": 443
+        },
+        "result": "## Port api.example:443\n- 可达 (TCP 连接成功)\n- elapsed: 2 ms"
+      },
+      {
+        "tool": "http_check",
+        "args": {
+          "url": "https://api.example/health"
+        },
+        "result": "## HTTP Check https://api.example/health\n- status: 503 Service Unavailable\n- elapsed: 7 ms\n- final_url: https://api.example/health\n- headers: {}\n- body_preview: "
+      }
+    ],
+    "expected": "http_status"
+  },
+  {
+    "name": "主机指标恰好等于两项阈值",
+    "probes": [
+      {
+        "tool": "get_local_cpu_memory",
+        "args": {},
+        "result": "## 本机 CPU / 内存\n\n- CPU 总使用率: 80%\n- 每核心 CPU: [80]\n- 内存使用率: 85%"
+      }
+    ],
+    "expected": "insufficient"
+  },
+  {
+    "name": "HTTP 正文中的故障字样不覆盖正常状态码",
+    "probes": [
+      {
+        "tool": "http_check",
+        "args": {
+          "url": "https://api.example/health"
+        },
+        "result": "## HTTP Check https://api.example/health\n- status: 200 OK\n- elapsed: 7 ms\n- final_url: https://api.example/health\n- headers: {}\n- body_preview: 故障演示 HTTP 503，连接被拒绝"
+      }
+    ],
+    "expected": "insufficient"
+  },
+  {
+    "name": "工具返回不可识别的非标准文本",
+    "probes": [
+      {
+        "tool": "get_local_cpu_memory",
+        "args": {},
+        "result": "估计 CPU 100%，没有监控记录"
+      }
+    ],
+    "expected": "insufficient"
+  },
+  {
+    "name": "权限拒绝不等于端口异常",
+    "probes": [
+      {
+        "tool": "check_port",
+        "args": {
+          "host": "api.example",
+          "port": 443
+        },
+        "result": "[拒绝] 当前策略禁止探测"
+      }
+    ],
+    "expected": "insufficient"
+  },
+  {
+    "name": "工具异常不等于服务故障",
+    "probes": [
+      {
+        "tool": "dns_lookup",
+        "args": {
+          "domain": "api.example"
+        },
+        "result": "[执行失败: TimeoutError]"
+      }
+    ],
+    "expected": "insufficient"
+  },
+  {
+    "name": "熔断跳过不作为证据",
+    "probes": [
+      {
+        "tool": "check_port",
+        "args": {
+          "host": "api.example",
+          "port": 443
+        },
+        "result": "[circuit-open] 工具近期连续失败"
+      }
+    ],
+    "expected": "insufficient"
+  },
+  {
+    "name": "调用目标与结果目标不匹配",
+    "probes": [
+      {
+        "tool": "check_port",
+        "args": {
+          "host": "api.example",
+          "port": 443
+        },
+        "result": "## Port other.example:443\n- **不可达** (连接被拒绝, 端口未监听)"
+      }
+    ],
+    "expected": "insufficient"
+  },
+  {
+    "name": "同一故障多次重试仍只有一个调查方向",
+    "probes": [
+      {
+        "tool": "check_port",
+        "args": {
+          "host": "api.example",
+          "port": 443
+        },
+        "result": "## Port api.example:443\n- **不可达** (连接被拒绝, 端口未监听)"
+      },
+      {
+        "tool": "check_port",
+        "args": {
+          "host": "api.example",
+          "port": 443
+        },
+        "result": "## Port api.example:443\n- **不可达** (连接被拒绝, 端口未监听)"
+      },
+      {
+        "tool": "check_port",
+        "args": {
+          "host": "api.example",
+          "port": 443
+        },
+        "result": "## Port api.example:443\n- **不可达** (连接被拒绝, 端口未监听)"
+      }
+    ],
+    "expected": "tcp_connectivity"
+  },
+  {
+    "name": "同一端口复测已恢复",
+    "probes": [
+      {
+        "tool": "check_port",
+        "args": {
+          "host": "api.example",
+          "port": 443
+        },
+        "result": "## Port api.example:443\n- **不可达** (连接被拒绝, 端口未监听)"
+      },
+      {
+        "tool": "check_port",
+        "args": {
+          "host": "api.example",
+          "port": 443
+        },
+        "result": "## Port api.example:443\n- 可达 (TCP 连接成功)\n- elapsed: 2 ms"
+      }
+    ],
+    "expected": "conflicted"
+  },
+  {
+    "name": "同一域名先成功后无法解析",
+    "probes": [
+      {
+        "tool": "dns_lookup",
+        "args": {
+          "domain": "api.example"
+        },
+        "result": "## DNS Lookup api.example\n- IPs: ['192.0.2.10']\n- elapsed: 2 ms"
+      },
+      {
+        "tool": "dns_lookup",
+        "args": {
+          "domain": "api.example"
+        },
+        "result": "[失败] api.example DNS 解析失败: [Errno -2] Name or service not known"
+      }
+    ],
+    "expected": "conflicted"
+  },
+  {
+    "name": "本机 CPU 复测低于阈值",
+    "probes": [
+      {
+        "tool": "get_local_cpu_memory",
+        "args": {},
+        "result": "## 本机 CPU / 内存\n\n- CPU 总使用率: 95%\n- 每核心 CPU: [95]\n- 内存使用率: 30%"
+      },
+      {
+        "tool": "get_local_cpu_memory",
+        "args": {},
+        "result": "## 本机 CPU / 内存\n\n- CPU 总使用率: 17%\n- 每核心 CPU: [17]\n- 内存使用率: 38%"
+      }
+    ],
+    "expected": "conflicted"
+  },
+  {
+    "name": "不同主机同一端口的两个结果不冲突",
+    "probes": [
+      {
+        "tool": "check_port",
+        "args": {
+          "host": "api.example",
+          "port": 443
+        },
+        "result": "## Port api.example:443\n- **不可达** (连接被拒绝, 端口未监听)"
+      },
+      {
+        "tool": "check_port",
+        "args": {
+          "host": "other.example",
+          "port": 443
+        },
+        "result": "## Port other.example:443\n- 可达 (TCP 连接成功)\n- elapsed: 2 ms"
+      }
+    ],
+    "expected": "tcp_connectivity"
+  },
+  {
+    "name": "同一主机不同端口分别判断",
+    "probes": [
+      {
+        "tool": "check_port",
+        "args": {
+          "host": "api.example",
+          "port": 443
+        },
+        "result": "## Port api.example:443\n- 可达 (TCP 连接成功)\n- elapsed: 2 ms"
+      },
+      {
+        "tool": "check_port",
+        "args": {
+          "host": "api.example",
+          "port": 8443
+        },
+        "result": "## Port api.example:8443\n- **不可达** (连接被拒绝, 端口未监听)"
+      }
+    ],
+    "expected": "tcp_connectivity"
+  },
+  {
+    "name": "同一域名不同路径分别判断",
+    "probes": [
+      {
+        "tool": "http_check",
+        "args": {
+          "url": "https://api.example/health"
+        },
+        "result": "## HTTP Check https://api.example/health\n- status: 200 OK\n- elapsed: 7 ms\n- final_url: https://api.example/health\n- headers: {}\n- body_preview: "
+      },
+      {
+        "tool": "http_check",
+        "args": {
+          "url": "https://api.example/ready"
+        },
+        "result": "## HTTP Check https://api.example/ready\n- status: 503 Service Unavailable\n- elapsed: 7 ms\n- final_url: https://api.example/ready\n- headers: {}\n- body_preview: "
+      }
+    ],
+    "expected": "http_status"
+  },
+  {
+    "name": "无丢包且域名解析、端口和应用探测均正常",
+    "probes": [
+      {
+        "tool": "ping_host",
+        "args": {
+          "host": "api.example",
+          "count": 4
+        },
+        "result": "## ping api.example (count=4)\n\n```\n4 packets transmitted, 4 received, 0% packet loss\n```"
+      },
+      {
+        "tool": "dns_lookup",
+        "args": {
+          "domain": "api.example"
+        },
+        "result": "## DNS Lookup api.example\n- IPs: ['192.0.2.10']\n- elapsed: 2 ms"
+      },
+      {
+        "tool": "check_port",
+        "args": {
+          "host": "api.example",
+          "port": 443
+        },
+        "result": "## Port api.example:443\n- 可达 (TCP 连接成功)\n- elapsed: 2 ms"
+      },
+      {
+        "tool": "http_check",
+        "args": {
+          "url": "https://api.example/health"
+        },
+        "result": "## HTTP Check https://api.example/health\n- status: 200 OK\n- elapsed: 7 ms\n- final_url: https://api.example/health\n- headers: {}\n- body_preview: "
+      }
+    ],
+    "expected": "insufficient"
+  },
+  {
+    "name": "两项主机指标同时偏高优先于单一异常",
+    "probes": [
+      {
+        "tool": "http_check",
+        "args": {
+          "url": "https://api.example/health"
+        },
+        "result": "## HTTP Check https://api.example/health\n- status: 503 Service Unavailable\n- elapsed: 7 ms\n- final_url: https://api.example/health\n- headers: {}\n- body_preview: "
+      },
+      {
+        "tool": "get_local_cpu_memory",
+        "args": {},
+        "result": "## 本机 CPU / 内存\n\n- CPU 总使用率: 99%\n- 每核心 CPU: [99]\n- 内存使用率: 90%"
+      }
+    ],
+    "expected": "host_pressure"
+  },
+  {
+    "name": "主机总览显示内存使用率偏高",
+    "probes": [
+      {
+        "tool": "get_local_system_overview",
+        "args": {},
+        "result": "## 本机系统概览\n\n- 系统: Demo 1.0\n- 机器: demo\n- CPU 核心: 物理 2 / 逻辑 4\n- CPU 使用率: 10%\n- 内存使用率: 89% (89.0GB / 100.0GB)\n- Swap 使用率: 0% (0.0GB / 0.0GB)"
+      }
+    ],
+    "expected": "memory_percent"
+  },
+  {
+    "name": "同一主机在总览和独立采样中的 CPU 指标不一致",
+    "probes": [
+      {
+        "tool": "get_local_system_overview",
+        "args": {},
+        "result": "## 本机系统概览\n\n- 系统: Demo 1.0\n- 机器: demo\n- CPU 核心: 物理 2 / 逻辑 4\n- CPU 使用率: 13%\n- 内存使用率: 36% (36.0GB / 100.0GB)\n- Swap 使用率: 0% (0.0GB / 0.0GB)"
+      },
+      {
+        "tool": "get_local_cpu_memory",
+        "args": {},
+        "result": "## 本机 CPU / 内存\n\n- CPU 总使用率: 91.5%\n- 每核心 CPU: [91.5]\n- 内存使用率: 31%"
+      }
+    ],
+    "expected": "conflicted"
+  },
+  {
+    "name": "容器暂停时仍可能标记为运行",
+    "probes": [
+      {
+        "tool": "docker_inspect",
+        "args": {
+          "name": "demo-container"
+        },
+        "result": "## 容器 demo-container 详细信息\n- 状态: paused (running=True)\n- 启动于: ?\n- 重启次数: 0\n- 镜像: demo\n- 命令: []\n- 重启策略: no\n- 退出码: 0\n- 错误信息: (无)"
+      }
+    ],
+    "expected": "container_state"
+  },
+  {
+    "name": "同一容器退出后重新运行",
+    "probes": [
+      {
+        "tool": "docker_inspect",
+        "args": {
+          "name": "demo-container"
+        },
+        "result": "## 容器 demo-container 详细信息\n- 状态: exited (running=False)\n- 启动于: ?\n- 重启次数: 0\n- 镜像: demo\n- 命令: []\n- 重启策略: no\n- 退出码: 0\n- 错误信息: (无)"
+      },
+      {
+        "tool": "docker_inspect",
+        "args": {
+          "name": "demo-container"
+        },
+        "result": "## 容器 demo-container 详细信息\n- 状态: running (running=True)\n- 启动于: ?\n- 重启次数: 0\n- 镜像: demo\n- 命令: []\n- 重启策略: no\n- 退出码: 0\n- 错误信息: (无)"
+      }
+    ],
+    "expected": "conflicted"
+  }
+]

@@ -14,7 +14,7 @@
    └───────┬────────┘
            ▼
    ┌────────────────┐
-   │    Merger      │ (综合多专家报告，输出最终 response)
+   │ 核查证据与合并 │ (检查冲突、按需复测，输出带引用的报告)
    └───────┬────────┘
            ▼
    ┌──────────────────────────┐
@@ -45,6 +45,7 @@ from app.agents.orchestrator import orchestrator_node
 from app.agents.merger import merger_node
 from app.agents.critic import critic_node
 from app.agents.state import PlanExecuteState
+from app.agents.verification import verify_observations
 from app.runtime.transitions import (
     EXECUTOR_OK,
     EXECUTOR_TOOL_ERROR,
@@ -128,7 +129,8 @@ async def expert_node(state: PlanExecuteState) -> dict:
     ):
         logger.warning(f"[ExpertNode] {skill} 未生成有效报告")
         return {"expert_failures": [skill]}
-    return {"expert_reports": [response], "transition_history": history}
+    return {"expert_reports": [response], "transition_history": history,
+            "evidence": result.get("evidence", [])}
 
 
 # =====================================================================
@@ -180,6 +182,7 @@ def build_aiops_graph():
     workflow.add_node("precheck", precheck_node)
     workflow.add_node("orchestrator", orchestrator_node)
     workflow.add_node("expert_node", expert_node)
+    workflow.add_node("verify_observations", verify_observations)
     workflow.add_node("merger", merger_node)
     workflow.add_node("remediation_planner", remediation_planner_node)
     workflow.add_node("action_executor", action_executor_node)
@@ -198,7 +201,8 @@ def build_aiops_graph():
         ["expert_node", "merger", END]
     )
     
-    workflow.add_edge("expert_node", "merger")
+    workflow.add_edge("expert_node", "verify_observations")
+    workflow.add_edge("verify_observations", "merger")
     workflow.add_conditional_edges("merger", route_after_merger)
     
     workflow.add_conditional_edges(

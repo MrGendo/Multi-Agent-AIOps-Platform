@@ -74,6 +74,9 @@ async def critic_node(state: PlanExecuteState) -> PlanExecuteState:
     
     return {
         "critic_passed": decision.is_passed,
+        # 被驳回的步骤仍可在执行详情中追踪，但不能为之后的纯文字重试提供依据。
+        "evidence": state.get("step_evidence", []) if decision.is_passed else [],
+        "step_evidence": [],
         "critic_feedback": decision.feedback if not decision.is_passed else "",
         "transition_history": [transition]
     }

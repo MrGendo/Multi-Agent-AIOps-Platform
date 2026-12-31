@@ -58,6 +58,9 @@ class PlanExecuteState(TypedDict, total=False):
     plan: List[str]
     past_steps: Annotated[List[Tuple[str, str]], operator.add]
     probe_steps: Annotated[List[Tuple[str, str]], operator.add]  # 从工具消息提取的网络探测结论
+    step_evidence: List[dict]  # 每次执行覆盖前一步的待核查观测
+    evidence: Annotated[List[dict], operator.add]  # 只归集校验通过的步骤
+    analysis: dict  # 合流后统一核查的假设、引用和冲突
     response: str
     expert_reports: Annotated[List[str], operator.add]     # 主图使用: 各专家的结论合并
     expert_failures: Annotated[List[str], operator.add]    # 只汇总缺失报告的专家名，不把异常文本混入证据
