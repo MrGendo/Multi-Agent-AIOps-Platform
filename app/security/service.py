@@ -19,6 +19,7 @@ from typing import Any, AsyncIterator, Dict
 from loguru import logger
 
 from app.agents.stream_sink import set_sink
+from app.runtime.budget import budgeted_stream
 from app.security.domain_classifier import classify_domain
 
 
@@ -29,6 +30,7 @@ def _make_event(
     return {"type": event_type, "stage": stage, "message": message, "data": data}
 
 
+@budgeted_stream
 async def stream_triage(
     query: str, *, session_id: str = "default"
 ) -> AsyncIterator[Dict[str, Any]]:
@@ -195,8 +197,8 @@ async def stream_triage(
         except Exception as exc:
             logger.warning(f"[secops] 对话会话创建失败 (忽略): {exc}")
 
-    # 研判经验异步沉淀 (与 AIOps 域 consolidation 对称; fail-soft 不阻塞)
-    if fact_sheet:
+    # 待复核结论不写入后续告警使用的经验库。
+    if fact_sheet and not final_state.get("needs_review"):
         try:
             from app.security.consolidation import consolidate_triage_report
 
@@ -224,6 +226,9 @@ async def stream_triage(
         message="安全研判流程完成",
         elapsed_ms=elapsed_ms,
         verdict=verdict,
+        severity=severity,
+        critic_status=final_state.get("critic_status", ""),
+        needs_review=final_state.get("needs_review", False),
         response_mode=final_state.get("response_mode", ""),
         report_len=len(fact_sheet),
         dialogue_session_id=dialogue_session_id,
@@ -253,6 +258,11 @@ async def _convert_secops_event(
                 "report_generated",
                 message="初筛判定误报/噪声, 已拦截",
                 report=node_output.get("fact_sheet", ""),
+                verdict=node_output.get("verdict", "benign"),
+                severity=node_output.get("severity", ""),
+                response_mode=node_output.get("response_mode", "observe"),
+                critic_status="skipped",
+                needs_review=False,
             )
         else:
             yield _make_event(
@@ -312,16 +322,15 @@ async def _convert_secops_event(
             )
 
     elif node_name == "critic":
-        passed = node_output.get("critic_passed", True)
-        if passed:
-            yield _make_event("critic", "critic_passed", message="研判审计通过")
-        else:
-            yield _make_event(
-                "critic",
-                "critic_rejected",
-                message="研判审计驳回: 证据与结论不匹配",
-                feedback=node_output.get("critic_feedback", ""),
-            )
+        status = node_output.get("critic_status", "unavailable")
+        message = {
+            "passed": "研判审计通过",
+            "rejected": "研判审计驳回，证据与结论不匹配",
+        }.get(status, "研判审计不可用，需要人工复核")
+        yield _make_event(
+            "critic", f"critic_{status}", message=message, critic_status=status,
+            feedback=node_output.get("critic_feedback", ""),
+        )
 
     elif node_name == "reporter":
         fact_sheet = node_output.get("fact_sheet", "")
@@ -332,6 +341,9 @@ async def _convert_secops_event(
                 message="安全研判报告已生成",
                 report=fact_sheet,
                 verdict=node_output.get("verdict", ""),
+                severity=node_output.get("severity", ""),
+                critic_status=node_output.get("critic_status", ""),
+                needs_review=node_output.get("needs_review", False),
                 # 置信度透传 (校准闭环: webhook 落盘/前端展示用; reporter 不产生
                 # 置信度, 从 state 原样带回 — 只组织不推翻)
                 confidence=node_output.get("confidence", 0.0),

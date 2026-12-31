@@ -1,24 +1,15 @@
-"""负证据早停 (软预检): 目标查不到时诚实止损, 不再无限挖掘.
-
-与 precheck (硬门) 的分工:
-  - precheck (硬门, 图最前端): 只拦「本机可硬证伪」的目标 (TCP RST x2), 0 token 短路。
-  - negative_evidence (软门, Replanner 内): 远端/无地址目标过了硬门后, 专家在执行中
-    踩到连续的「连接被拒/域名不存在/查无此物」时, 提前收尾并如实报告
-    「关键探测一致失败, 目标疑似不存在/不可达」, 而不是烧完剩余预算绕着找解释。
-
-判定刻意保守 (防误杀真实故障):
-  - 强证据: connection refused / 连接被拒绝 / 无监听 / no such host / NXDOMAIN /
-    域名无法解析 —— 直接指向「目标不存在」
-  - 弱证据: not found / 404 / 无数据 / 查不到 / 超时 —— 也可能是权限、网络、配置问题
-  - 触发阈值: ≥3 个不同步骤踩强证据, 或 ≥2 步强 + ≥2 步弱; 其余情况照常 Replan
-"""
+"""多次独立网络探测失败时停止重复探测，不据此排除服务故障。"""
 
 from __future__ import annotations
 
 import re
 from typing import List, Tuple
 
-# 直接指向「目标不存在」的硬信号 (不区分大小写匹配)
+from langchain_core.messages import ToolMessage
+
+from app.agents.content_utils import extract_text
+
+# 直接观察到的拒绝、解析或注册失败，不等于目标不存在。
 _STRONG_MARKERS = (
     "connection refused",
     "连接被拒绝",
@@ -46,6 +37,46 @@ _WEAK_MARKERS = (
     "connection failed",
 )
 
+_TARGET = re.compile(r"(?:[a-z0-9_-]+\.)+[a-z0-9_-]+(?::\d+)?|[a-z0-9_-]+:\d+")
+_CONTRADICTION = re.compile(
+    r"成功|正常|恢复|已连通|(?<!不)可达|未(?:出现|发生|发现|见|检测到|观察到)|没有|并非|不是|排除|否认"
+    r"|\b(?:succeeded|success(?:ful)?|connected|reachable|ok|never)\b|\bnot\s+(?!found)"
+    r"|\bno\s+(?:connection refused|timeout|nxdomain)|(?:http(?:/\d(?:\.\d)?)?|status)[:：\s]+[1-5]\d\d",
+    re.IGNORECASE,
+)
+
+
+def collect_probe_results(messages: list) -> str:
+    """只识别内置网络工具的固定输出，未知格式、策略拒绝或任意 HTTP 响应都阻止早停。
+
+    不保留 URL、响应正文或异常详情，也不让正文内出现的错误关键词参与计数。
+    """
+    probes = []
+    for msg in messages:
+        if not isinstance(msg, ToolMessage) or msg.name not in {"dns_lookup", "check_port", "http_check"}:
+            continue
+        if msg.status == "error":
+            return "工具执行异常"
+        text = extract_text(msg).strip().lower()
+        port = re.fullmatch(
+            r"## port ([a-z0-9_.-]+:\d+)\n- \*\*不可达\*\* "
+            r"\((连接被拒绝, 端口未监听|超时 \d+(?:\.\d+)?s, 可能被防火墙挡)\)",
+            text,
+        )
+        dns = re.fullmatch(
+            r"\[失败\] ([a-z0-9_.-]+) dns 解析失败: (?:\[errno -?\d+\] )?"
+            r"(?:name or service not known|nodename nor servname provided, or not known|no such host|nxdomain)",
+            text,
+        )
+        if msg.name == "check_port" and port:
+            reason = "超时" if port[2].startswith("超时") else "连接被拒绝"
+            probes.append(f"{port[1]} {reason}")
+        elif msg.name in {"dns_lookup", "check_port"} and dns:
+            probes.append(f"{dns[1]} no such host")
+        else:
+            return "探测有反证或结果不确定"
+    return "; ".join(probes)
+
 
 class NegativeEvidence:
     """跨步骤汇总的负证据统计 (按不同步骤计数, 单步多标记不重复计)."""
@@ -53,6 +84,7 @@ class NegativeEvidence:
     def __init__(self) -> None:
         self.strong_steps: List[Tuple[str, str]] = []   # (步骤名, 命中标记)
         self.weak_steps: List[Tuple[str, str]] = []
+        self.blocked = False
 
     @property
     def strong(self) -> int:
@@ -69,40 +101,49 @@ class NegativeEvidence:
         return out
 
 
-def count_negative_evidence(past_steps: List[Tuple[str, str]]) -> NegativeEvidence:
-    """扫描已执行步骤的结果文本, 按步骤聚合负证据.
-
-    计数粒度: 单步只计 1 次 (防单步刷满阈值)。但 Executor 一步常并行探测多个
-    目标 (dns_lookup + check_port + http_check 同步返回), 结果里同一标记命中
-    多个不同 host 时, 说明是「目标级」缺失而非单工具抖动 —— 按目标数补计,
-    每步上限 2 (阈值 3, 单步不足以触发, 必须有另一步佐证 — 防并行批一步全黑直接误停)。
-    """
+def count_negative_evidence(
+    past_steps: List[Tuple[str, str]], *, summaries: List[Tuple[str, str]] | None = None
+) -> NegativeEvidence:
+    """同一步最多两项，跨步骤按探测类型和目标去重，重试不能增加票数。"""
     neg = NegativeEvidence()
+    if any(_CONTRADICTION.search(result) for _, result in summaries or []):
+        neg.blocked = True
+        return neg
+    seen_steps = set()
+    seen_probes = set()
     for step, result in past_steps or []:
-        text = (result or "").lower()
-        if not text:
-            continue
-        for marker in _STRONG_MARKERS:
-            if marker in text:
-                # 目标级折算: 该标记伴随的不同 IPv4/域名/主机:端口 出现次数
-                targets = set(re.findall(r"[a-z0-9][a-z0-9.\-]*(?:\.[a-z]{2,}|\.\d+)(?::\d+)?", text))
-                # 排除标记词本身被误算 (如 refused 不是主机名)
-                targets = {t for t in targets if len(t) > 3 and marker not in t}
-                weight = min(2, max(1, len(targets)))
-                for _ in range(weight):
-                    neg.strong_steps.append((step or "(未命名步骤)", marker))
-                break
-        else:
-            for marker in _WEAK_MARKERS:
-                if marker in text:
-                    neg.weak_steps.append((step or "(未命名步骤)", marker))
-                    break  # 单步只计一次弱
+        step_key = (step or "").strip().lower()
+        count = 0
+        for text in re.split(r"[;；\n]+", (result or "").lower()):
+            target = _TARGET.search(text)
+            # 主机名里的 timeout、端口 404 等文本不是探测结论。
+            status = _TARGET.sub("", text)
+            marker = next((m for m in _STRONG_MARKERS + _WEAK_MARKERS if m in status), "")
+            if not marker or _CONTRADICTION.search(status):
+                neg.blocked = True
+                continue
+            if marker in {"connection refused", "连接被拒绝", "无监听", "no listener", "timeout", "超时"}:
+                kind = "tcp"
+            elif marker in _STRONG_MARKERS and marker != "服务不存在":
+                kind = "dns"
+            else:
+                kind = marker
+            key = (kind, target[0] if target else "")
+            if key in seen_probes:
+                continue
+            seen_probes.add(key)
+            if step_key in seen_steps or count >= 2:
+                continue
+            count += 1
+            bucket = neg.strong_steps if marker in _STRONG_MARKERS else neg.weak_steps
+            bucket.append((step or "(未命名步骤)", text.strip() if target else marker))
+        seen_steps.add(step_key)
     return neg
 
 
 def should_stop_for_nonexistence(neg: NegativeEvidence) -> bool:
-    """触发阈值 (保守): ≥3 步强, 或 ≥2 步强 + ≥2 步弱."""
-    return neg.strong >= 3 or (neg.strong >= 2 and neg.weak >= 2)
+    """没有反证且至少三项强证据，或两项强证据加两项弱证据。"""
+    return not neg.blocked and (neg.strong >= 3 or (neg.strong >= 2 and neg.weak >= 2))
 
 
 def build_nonexistence_report(
@@ -111,24 +152,23 @@ def build_nonexistence_report(
     skill: str,
     current_time: str,
 ) -> str:
-    """诚实止损报告: 说清测了什么、全部失败、目标疑似不存在, 不编造根因."""
+    """报告实际探测范围，不把不可达写成排除内部故障的依据。"""
     lines = [
-        "# 故障诊断报告（提前止损：目标疑似不存在）",
+        "# 故障诊断报告（提前停止重复探测）",
         "",
         f"**生成时间**: {current_time}",
         f"**执行专家**: {skill or 'generic_oncall'}",
         "",
         "## 一、问题概述",
         f"- 现象: {user_input.strip()[:200]}",
-        "- 诊断结论: **多个关键探测一致失败，诊断目标疑似不存在或不可达**，已提前止损。",
+        "- 诊断结论: **多次独立网络探测失败，根因尚未确认**。",
         "",
-        "## 二、关键证据（全部为负向结果）",
+        "## 二、失败的探测",
         "",
         *neg.samples(),
         "",
         "## 三、分析",
-        "上述探测覆盖了该故障域的核心验证路径（连接/解析/存在性），结果一致指向目标本身缺失，",
-        "而非目标内部的故障。此时继续深挖只会消耗预算并产生臆测性结论，故停止。",
+        "当前结果只能说明从本探测点访问失败。服务停机、端口未监听或 DNS 故障均有可能。",
         "",
         "## 四、建议（按顺序确认）",
         "1. **确认目标地址是否正确**：告警中的 host/port/服务名是否拼写正确、是否是预期的那套环境。",
@@ -136,6 +176,6 @@ def build_nonexistence_report(
         "3. **补充信息后重新发起**：提供正确的 `host:port` 或服务名，我将重新完整诊断。",
         "",
         "## 五、结论",
-        "目标不存在/不可达的可能性极高；这不是一次目标内部的故障，无需按故障 SOP 处置。",
+        "请继续按故障 SOP 核实服务状态、解析配置和网络路径，不要据此关闭告警。",
     ]
     return "\n".join(lines)

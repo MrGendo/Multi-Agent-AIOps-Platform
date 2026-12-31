@@ -9,6 +9,7 @@ from loguru import logger
 
 from app.config import settings
 from app.core.llm import get_chat_llm
+from app.runtime.budget import invoke_model
 from app.runtime.agent_harness import get_agent_harness
 import app.services.chat_memory as chat_memory
 from app.services.rag.utils import content_to_text, format_history
@@ -39,7 +40,7 @@ async def rewrite_question(
             timeout=20,
             max_retries=1,
         )
-        resp = await llm.ainvoke([HumanMessage(content=prompt)])
+        resp = await invoke_model(llm, [HumanMessage(content=prompt)])
         rewritten = content_to_text(resp.content).strip().strip("\"'")
         if rewritten:
             logger.info(f"[rag] query rewrite: {question[:80]} -> {rewritten[:120]}")
@@ -76,7 +77,7 @@ async def compact_if_needed(session_id: str) -> None:
             timeout=40,
             max_retries=1,
         )
-        resp = await llm.ainvoke([HumanMessage(content=prompt)])
+        resp = await invoke_model(llm, [HumanMessage(content=prompt)])
         summary = content_to_text(resp.content).strip()
         if summary:
             await chat_memory.set_summary(

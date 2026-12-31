@@ -57,17 +57,24 @@ async def test_critic_reject(monkeypatch):
     assert out["transition_history"][0]["reason"] == "CRITIC_REJECTED"
 
 
-async def test_critic_llm_failure_defaults_pass(monkeypatch):
-    # LLM 异常时为不阻塞流程默认放行
+async def test_critic_llm_failure_requires_review(monkeypatch):
+    from app.agents.graph import route_after_critic, route_after_merger
+    from app.agents.merger import merger_node
+    from app.services.aiops_service import _convert_node_event
+
     out = await _critic_with_decision(
-        monkeypatch, None, raise_exc=RuntimeError("LLM down")
+        monkeypatch, None, raise_exc=TimeoutError()
     )
-    assert out["critic_passed"] is True
-    assert out["critic_feedback"] == ""
+    assert out["critic_passed"] is None
+    assert route_after_critic(out) == "replanner"
+    events = [e async for e in _convert_node_event("critic", out)]
+    assert events[0]["stage"] == "critic_unavailable"
+    report = await merger_node({**out, "expert_reports": ["已有证据"]})
+    assert report["diagnosis_partial"] and "未完成校验" in report["response"]
+    assert route_after_merger(report) != "remediation_planner"
 
 
-async def test_critic_no_steps_passes_early(monkeypatch):
-    # 没有任何 past_steps → 不调 LLM 直接通过
+async def test_critic_no_steps_is_unreviewed(monkeypatch):
     called = {"n": 0}
 
     async def fail_if_called(**kwargs):
@@ -76,7 +83,7 @@ async def test_critic_no_steps_passes_early(monkeypatch):
 
     monkeypatch.setattr(critic_mod, "ainvoke_structured", fail_if_called)
     out = await critic_node({"input": "q", "past_steps": []})
-    assert out["critic_passed"] is True
+    assert out["critic_passed"] is None
     assert called["n"] == 0
 
 

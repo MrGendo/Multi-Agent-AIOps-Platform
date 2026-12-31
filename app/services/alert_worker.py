@@ -50,13 +50,16 @@ async def run_diagnosis(claim: dispatch.ClaimedRun, write_history: HistoryWriter
                     stage = event.get("stage")
                     result.error = (
                         stage
-                        if stage in ("diagnosis_failed", "concurrency_limited", "planning_failed")
+                        if stage in ("diagnosis_failed", "concurrency_limited", "planning_failed", "budget_exceeded")
                         else "stream_error"
                     )
                 elif kind == "action_request":
                     waiting = bool((data.get("plan") or "").strip())
                 elif kind == "complete":
                     complete = True
+                    if data.get("outcome") == "partial":
+                        # 沿用现有失败终态，保留部分报告供人工复核，不增加成功计数。
+                        result.error = "partial_diagnosis"
                 elif kind == "tool_call":
                     status = data.get("status")
                     if status not in (ToolExecStatus.OK, ToolExecStatus.CIRCUIT_OPEN):

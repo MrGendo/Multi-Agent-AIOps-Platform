@@ -27,6 +27,7 @@ from loguru import logger
 
 from app.agents import build_aiops_graph
 from app.agents.stream_sink import set_sink
+from app.runtime.budget import budgeted_stream
 from app.runtime.agent_harness import HarnessUsageStats, get_agent_harness
 import app.services.chat_memory as chat_memory
 from app.services.consolidation_worker import consolidate_diagnosis_report
@@ -51,6 +52,7 @@ def _make_event(
     return {"type": event_type, "stage": stage, "message": message, "data": data}
 
 
+@budgeted_stream
 async def stream_diagnose(
     query: str, *, session_id: str = "", resume_action: bool = False,
     action_approved: bool = False, wait_for_slot: bool = False,
@@ -136,6 +138,7 @@ async def stream_diagnose(
 
         runner_task = asyncio.create_task(_graph_runner())
         outcome = "completed"
+        has_report = False
         pending_error: Dict[str, Any] | None = None
 
         try:
@@ -180,8 +183,12 @@ async def stream_diagnose(
                                 outcome = "waiting_approval"
                             if node_name == "action_executor":
                                 outcome = node_output["remediation_outcome"]
-                            # 审批只更新展示，不把模拟记录当作新的排障经验。
-                            if sse_event["type"] == "report" and not resume_action:
+                            if sse_event["type"] == "report":
+                                has_report = bool(sse_event["data"].get("report", "").strip())
+                                if node_output.get("diagnosis_partial"):
+                                    outcome = "partial"
+                            # 仅完整会诊可用于追问和学习，部分证据、路由提示和模拟记录只展示。
+                            if node_name == "merger" and has_report and outcome == "completed" and not resume_action:
                                 report_text = (sse_event.get("data") or {}).get("report") or ""
                                 if report_text:
                                     try:
@@ -219,6 +226,7 @@ async def stream_diagnose(
                     outcome = "precheck_stopped"
                 elif etype == "report" and outcome == "precheck_stopped" and item.get("report"):
                     # 预检报告也能在同一会话中追问，但不作为专家诊断经验入库。
+                    has_report = bool(item["report"].strip())
                     await chat_memory.append_diagnosis_report(item["report"], session_id=session_id)
                 payload = {k: v for k, v in item.items() if k not in ("type", "message")}
                 if etype == "usage":
@@ -257,6 +265,8 @@ async def stream_diagnose(
                 message=stats_event.get("detail", ""),
                 **(stats_event.get("data") or {}),
             )
+            if not has_report and pending_error is None:
+                pending_error = _make_event("error", "diagnosis_failed", "未收到有效诊断报告，请人工核查")
             if pending_error is not None:
                 # 诊断已失败: 统计照发 (token 已消耗), 但以 error 收尾 —
                 # complete 会让前端把失败诊断标成「完成」, error 必须是终止信号
@@ -338,9 +348,11 @@ async def _convert_node_event(
             )
 
     elif node_name == "critic":
-        passed = node_output.get("critic_passed", True)
+        passed = node_output.get("critic_passed")
         feedback = node_output.get("critic_feedback", "")
-        if not passed:
+        if passed is None:
+            yield _make_event("critic", "critic_unavailable", "步骤校验不可用，请人工复核")
+        elif not passed:
             yield _make_event(
                 "critic",
                 "critic_rejected",
@@ -388,13 +400,16 @@ async def _convert_node_event(
         )
 
     elif node_name == "merger":
-        response = node_output.get("response", "")
-        if response:
-            yield _make_event(
-                "report",
-                "report_generated",
-                message="多专家会诊结束，已生成最终报告",
-                report=response,
-            )
+        response = (node_output.get("response") or "").strip()
+        if not response:
+            yield _make_event("error", "diagnosis_failed", "没有专家提供有效诊断报告，请人工核查")
+            return
+        partial = node_output.get("diagnosis_partial", False)
+        yield _make_event(
+            "report",
+            "partial_diagnosis" if partial else "report_generated",
+            message="诊断不完整，请人工复核" if partial else "多专家会诊结束，已生成最终报告",
+            report=response,
+        )
 
     # 其他未识别节点忽略 (例如内部节点)

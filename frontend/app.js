@@ -711,6 +711,18 @@ function setSecopsVerdict(verdict, confidence) {
     }
 }
 
+function setSecopsMode({ severity, response_mode: mode }) {
+    if (!mode) return;
+    const el = document.getElementById("secops-mode");
+    el.textContent = [severity, MODE_LABEL[mode] || mode].filter(Boolean).join(" · ");
+    el.className = `secops-mode m-${mode}`;
+}
+
+function reviewNotice(data) {
+    if (!data.needs_review) return "";
+    return data.critic_status === "rejected" ? "审计未通过，需要人工复核" : "审计未完成，需要人工复核";
+}
+
 function handleSecopsEvent(ev) {
     const t = ev.type;
     const d = ev.data || {};
@@ -753,7 +765,10 @@ function handleSecopsEvent(ev) {
         secopsFinding(`<span class="f-tag tag-analyst">Analyst</span> 判定 <b>${escapeHtml(VERDICT_LABEL[d.verdict]?.text || d.verdict || "?")}</b> · 置信度 ${typeof d.confidence === "number" ? (d.confidence * 100).toFixed(0) + "%" : "—"} <span class="t-dim">${escapeHtml((d.assessment || "").slice(0, 120))}…</span>`);
     } else if (t === "critic") {
         secopsStage("critic", ev.stage === "critic_rejected" ? "active" : "done");
-        if (ev.stage === "critic_rejected") {
+        if (ev.stage === "critic_unavailable" || d.critic_status === "unavailable") {
+            secopsFinding('<span class="f-tag tag-critic">Critic</span> 审计未完成，需要人工复核');
+            statusEl.textContent = "审计未完成，需要人工复核";
+        } else if (ev.stage === "critic_rejected") {
             secopsFinding(`<span class="f-tag tag-critic">Critic</span> <b>驳回</b>: 证据与结论不匹配, 要求重研判 <span class="t-dim">${escapeHtml(d.feedback || "")}</span>`);
             secopsStage("analyst", "active");
         } else {
@@ -763,7 +778,7 @@ function handleSecopsEvent(ev) {
         }
     } else if (t === "report") {
         secopsStage("reporter", "done");
-        statusEl.textContent = "报告已生成，等待确认";
+        statusEl.textContent = reviewNotice(d) || "报告已生成，等待确认";
         const repEl = document.getElementById("secops-report");
         repEl.classList.remove("hidden");
         // 剥掉后端追加的两个纯文字段 (攻击链/漏洞解读), 用结构化字段渲染可视化卡片, 避免重复
@@ -771,11 +786,7 @@ function handleSecopsEvent(ev) {
         renderSecopsAttackChain(d.attack_chain);
         renderSecopsVulnExplains(d.vuln_explains);
         if (d.verdict) setSecopsVerdict(d.verdict, d.confidence);
-        const modeEl = document.getElementById("secops-mode");
-        if (modeEl && d.response_mode) {
-            modeEl.textContent = MODE_LABEL[d.response_mode] || d.response_mode;
-            modeEl.className = `secops-mode m-${d.response_mode}`;
-        }
+        setSecopsMode(d);
     } else if (t === "action_request") {
         secopsFinding(`<span class="f-tag tag-domain">运维建议，未执行</span> ${escapeHtml(d.plan || "")}`);
     } else if (t === "followup_guidance") {
@@ -789,10 +800,12 @@ function handleSecopsEvent(ev) {
         const hasReport = Boolean(document.getElementById("secops-report").textContent.trim());
         if (!hasReport) throw new Error("未收到有效研判报告");
         if (d.outcome) {
-            statusEl.textContent = d.outcome === "waiting_approval" ? "运维建议待核查，未执行" : "已转运维诊断";
+            statusEl.textContent = d.outcome === "partial" ? "诊断不完整，请人工复核"
+                : d.outcome === "waiting_approval" ? "运维建议待核查，未执行" : "已转运维诊断";
             return;
         }
-        statusEl.textContent = d.has_guidance ? "待补充证据" : "研判完成";
+        statusEl.textContent = reviewNotice(d) || (d.has_guidance ? "待补充证据" : "研判完成");
+        setSecopsMode(d);
         if (lastSecopsSessionId) document.getElementById("secops-disposition").classList.remove("hidden");
         if (d.verdict) setSecopsVerdict(d.verdict, d.confidence);
         // 对话会话: 打开研判对话区
@@ -924,6 +937,16 @@ function appendDialogueMsg(role, content, extra = "") {
     msgs.scrollTop = msgs.scrollHeight;
 }
 
+function applyDialogueUpdate(data) {
+    if (data.llm_failed) return "";
+    setSecopsVerdict(data.verdict, data.confidence);
+    setSecopsMode(data);
+    if (!data.verdict_changed && !data.severity_changed) return "";
+    const label = [VERDICT_LABEL[data.verdict]?.text || data.verdict, data.severity,
+        MODE_LABEL[data.response_mode], `置信度 ${(data.confidence * 100).toFixed(0)}%`];
+    return `<div class="dlg-verdict-changed">判定更新：${escapeHtml(label.filter(Boolean).join(" · "))}</div>`;
+}
+
 async function sendDialogueMsg() {
     const input = document.getElementById("secops-dlg-input");
     const text = input.value.trim();
@@ -943,15 +966,12 @@ async function sendDialogueMsg() {
         const data = await resp.json();
         if (sid !== currentDialogueId) return;
         if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
-        const badge = data.verdict_changed
-            ? `<div class="dlg-verdict-changed">判定更新: ${escapeHtml(VERDICT_LABEL[data.verdict]?.text || data.verdict)} · 置信度 ${(data.confidence * 100).toFixed(0)}%</div>`
-            : "";
+        const badge = applyDialogueUpdate(data);
         const ev = (data.evidence_used || []).length
             ? `<div class="dlg-evidence">引用证据: ${data.evidence_used.map(escapeHtml).join(" · ")}</div>` : "";
         const next = (data.next_steps || []).length && data.needs_more_evidence
             ? `<div class="dlg-next">下一步: ${data.next_steps.map(escapeHtml).join("；")}</div>` : "";
         appendDialogueMsg("assistant", data.reply, badge + ev + next);
-        if (!data.llm_failed) setSecopsVerdict(data.verdict, data.confidence);
         statusEl.textContent = data.llm_failed ? "已收录，研判不可用" : "就绪";
     } catch (e) {
         if (sid !== currentDialogueId) return;
@@ -1034,9 +1054,10 @@ async function openHistoryDialogue(sid) {
         document.getElementById("secops-dialogue-wrap").classList.remove("hidden");
         const msgs = document.getElementById("secops-dlg-messages");
         msgs.innerHTML = "";
-        appendDialogueMsg("assistant", `历史会话恢复。原判定: ${VERDICT_LABEL[data.verdict]?.text || data.verdict}\n告警: ${data.alert_text?.slice(0, 200)}`);
+        appendDialogueMsg("assistant", `历史会话恢复。当前判定：${VERDICT_LABEL[data.verdict]?.text || data.verdict}\n告警：${data.alert_text?.slice(0, 200)}`);
         (data.turns || []).forEach((t) => appendDialogueMsg(t.role, t.content));
         setSecopsVerdict(data.verdict, data.confidence ?? "");
+        setSecopsMode(data);
         document.getElementById("secops-dialogue-wrap").scrollIntoView({ behavior: "smooth" });
     } catch (e) {
         if (request === historyRequest) alert(`打开会话失败: ${e.message}`);
@@ -1073,11 +1094,9 @@ async function handleDialogueImage(file) {
         const data = await resp.json();
         if (sid !== currentDialogueId) return;
         if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
-        const badge = data.verdict_changed
-            ? `<div class="dlg-verdict-changed">判定更新: ${escapeHtml(VERDICT_LABEL[data.verdict]?.text || data.verdict)} · 置信度 ${(data.confidence * 100).toFixed(0)}%</div>` : "";
+        const badge = applyDialogueUpdate(data);
         appendDialogueMsg("assistant",
-            `图片证据已提取并完成研判:\n${(data.extraction || "").slice(0, 300)}…`, badge);
-        if (!data.llm_failed) setSecopsVerdict(data.verdict, data.confidence);
+            `图片证据已提取：\n${(data.extraction || "").slice(0, 300)}\n${data.reply || ""}`, badge);
         statusEl.textContent = data.llm_failed ? "已收录，研判不可用" : "就绪";
     } catch (e) {
         if (sid !== currentDialogueId) return;
@@ -1100,12 +1119,13 @@ document.getElementById("secops-img-input").addEventListener("change", (e) => {
 function resetSecopsResult() {
     historyRequest++;
     document.getElementById("secops-dlg-input").value = "";
+    document.getElementById("secops-dlg-messages").replaceChildren();
     setText("secops-dlg-status", "就绪");
     const findingsEl = document.getElementById("secops-findings");
     const repEl = document.getElementById("secops-report");
     lastSecopsSessionId = "";
     currentDialogueId = null;
-    setText("secops-disp-result", "");
+    resetDisposition("secops-disp-result");
     for (const id of ["secops-dialogue-wrap", "secops-guidance", "secops-disposition"]) {
         document.getElementById(id).classList.add("hidden");
     }
@@ -1475,8 +1495,10 @@ function handleAiopsEvent(ev, planEl, stepsEl, reportEl, statusEl) {
             simulated: "模拟完成，未修改主机", declined: "已拒绝，未执行",
             skipped: "已跳过，未执行", precheck_stopped: "本机连接被拒绝，预检结束",
             waiting_approval: "待人工审批 · 仅模拟",
+            partial: "诊断不完整，请人工复核",
         };
         statusEl.textContent = labels[d.outcome] || "诊断完成";
+        if (d.outcome === "partial") setText("mon-stream-hint", statusEl.textContent);
         const follow = document.createElement("button");
         follow.className = "btn-ghost";
         follow.textContent = "在聊天中追问";
@@ -1981,6 +2003,7 @@ async function consumeSSE(response, onEvent, endType = "complete") {
         if (type === "error" || type === "corr_error") {
             const error = new Error(data.message || data.data?.message || "处理失败，请稍后重试");
             error.stage = data.stage;
+            error.code = data.error;
             throw error;
         }
         onEvent({ ...data, type });

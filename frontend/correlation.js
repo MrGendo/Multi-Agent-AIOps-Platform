@@ -91,7 +91,12 @@ async function sendCorrMsg() {
         if (!recorded) corrTurns++; // 兼容只返回研判答案的旧接口
         statusEl.textContent = degraded ? "告警已保存，研判暂不可用" : "可继续补充告警，或生成关联报告";
     } catch (e) {
-        if (recorded) {
+        if (e.code === "session_not_found") {
+            corrCid = null;
+            corrTurns = 0;
+            statusEl.textContent = "会话已删除，后续输入将创建新会话";
+            corrAppend(escapeHtml(statusEl.textContent), "msg msg-sys");
+        } else if (recorded) {
             statusEl.textContent = "告警已保存，研判未完成。无需重发，可生成报告";
             corrAppend(escapeHtml(statusEl.textContent), "msg msg-sys");
         } else {
@@ -122,7 +127,7 @@ document.getElementById("secops-corr-new").addEventListener("click", () => {
         document.getElementById("secops-corr-" + id).classList.add("hidden");
     }
     setText("secops-corr-messages", "");
-    setText("secops-corr-disp-result", "");
+    resetDisposition("secops-corr-disp-result");
     setText("secops-corr-status", "新会话，等待第一条告警");
     setCorrBusy(false);
     input.focus();
@@ -227,27 +232,56 @@ document.getElementById("secops-corr-report-btn").addEventListener("click", gene
 // ============================================================
 // 处置动作 → 后端枚举 (resolved/false_positive/deferred)
 const DISP_ACTION_MAP = { "已处置": "resolved", "误报": "false_positive", "搁置": "deferred" };
+const registrations = new WeakMap();
+
+function resetDisposition(resultId) {
+    const el = document.getElementById(resultId);
+    registrations.delete(el);
+    el.textContent = "";
+    el.parentElement.querySelectorAll(".disp-btn").forEach(btn => btn.disabled = false);
+}
 
 async function submitDisposition(action, resultEl, target) {
     const currentId = () => target === "corr" ? corrCid : lastSecopsSessionId;
     const sid = currentId();
     if (!sid) return;
+    // 超时或部分成功时，重复点击同一动作沿用原编号。切换结论才是新的登记。
+    const previous = registrations.get(resultEl);
+    if (previous?.busy) return;
+    const id = previous?.sid === sid && previous.action === action ? previous.id : newSessionId("disp");
+    const registration = { sid, action, id, busy: true };
+    registrations.set(resultEl, registration);
+    const buttons = resultEl.parentElement.querySelectorAll(".disp-btn");
+    buttons.forEach(btn => btn.disabled = true);
+    resultEl.textContent = "登记中…";
     try {
-        const body = { action: DISP_ACTION_MAP[action] || action, note: "" };
+        const body = { action: DISP_ACTION_MAP[action] || action, note: "", request_id: id };
         const url = target === "corr"
             ? `${API}/secops/correlation/${encodeURIComponent(sid)}/disposition`
             : `${API}/secops/${encodeURIComponent(sid)}/disposition`;
         const resp = await fetch(url, {
             method: "POST",
+            signal: AbortSignal.timeout(15000),
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(body),
         });
         const data = await resp.json().catch(() => ({}));
         if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
-        if (!data.recorded || data.session_id !== sid) throw new Error("未收到对应会话的登记确认");
+        if (!data.recorded || data.session_id !== sid || (data.request_id && data.request_id !== id)
+            || (data.disposition && data.disposition.action !== body.action)) {
+            throw new Error("未收到对应操作的登记确认，请重试原操作");
+        }
         if (sid === currentId()) resultEl.textContent = `已登记: ${action}`;
     } catch (e) {
-        if (sid === currentId()) resultEl.textContent = `登记失败: ${e.message}`;
+        if (sid === currentId()) {
+            resultEl.textContent = ["TimeoutError", "TypeError"].includes(e.name)
+                ? "登记结果未确认，请重试原操作" : e.message;
+        }
+    } finally {
+        if (registrations.get(resultEl) === registration) {
+            registration.busy = false;
+            buttons.forEach(btn => btn.disabled = false);
+        }
     }
 }
 
@@ -339,7 +373,15 @@ async function deleteHistorySession(sid) {
     const url = isDlg ? `${API}/secops/dialogue/${encodeURIComponent(sid)}` : `${API}/secops/correlation/${encodeURIComponent(sid)}`;
     try {
         const resp = await fetch(url, { method: "DELETE" });
-        if (!resp.ok && resp.status !== 404) throw new Error(`HTTP ${resp.status}`);
+        if (!resp.ok && resp.status !== 404) {
+            const data = await resp.json().catch(() => ({}));
+            throw new Error(data.detail || `HTTP ${resp.status}`);
+        }
+        historyRequest++;
+        if (sid === currentDialogueId) {
+            resetSecopsResult();
+            setText("secops-status", "会话已删除");
+        }
         loadSecopsHistory();
     } catch (e) {
         alert(`删除失败: ${e.message}`);

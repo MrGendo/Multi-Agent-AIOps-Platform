@@ -15,6 +15,7 @@ from app.core.llm import get_chat_llm
 from app.core.structured import ainvoke_structured
 from app.runtime.agent_harness import get_agent_harness
 from app.security.state import (
+    verify_replay_model,
     RESPONSE_MODES,
     SEVERITY_CRITICAL,
     SEVERITY_HIGH,
@@ -324,11 +325,17 @@ async def reporter_node(state: SecOpsState) -> dict:
     verdict = state.get("verdict") or "inconclusive"
     severity = _normalize_severity(state.get("severity", ""), "MEDIUM")
     response_mode = resolve_response_mode(severity)
+    critic_status = state.get("critic_status", "unavailable")
+    needs_review = critic_status != "passed"
+    review_banner = ""
+    if needs_review:
+        reason = "重研判后审计仍驳回" if critic_status == "rejected" else "审计未完成"
+        review_banner = f"> **{reason}，需要人工复核。** 以下为初步判断，请核实证据后再处置。\n\n"
 
     try:
-        harness = get_agent_harness()
-        model = harness.report_model()
+        model = state.get("replay_model") or get_agent_harness().report_model()
         llm = get_chat_llm(model=model, temperature=0.2, timeout=120, max_retries=3)
+        verify_replay_model(state, llm)
         sheet: FactSheet = await ainvoke_structured(
             llm=llm,
             schema_cls=FactSheet,
@@ -341,7 +348,9 @@ async def reporter_node(state: SecOpsState) -> dict:
         actions = _fallback_actions(response_mode)
         fact_sheet = _render_fallback_fact_sheet(state, verdict, severity, response_mode)
         return {
-            "fact_sheet": fact_sheet,
+            "fact_sheet": review_banner + fact_sheet,
+            "critic_status": critic_status,
+            "needs_review": needs_review,
             "verdict": verdict,
             # confidence 原样带回 (校准闭环 join 键; Reporter 只组织不产生置信度)
             "confidence": float(state.get("confidence") or 0.0),
@@ -353,10 +362,6 @@ async def reporter_node(state: SecOpsState) -> dict:
             "vuln_explains": [],
             "error": f"reporter_llm_failed: {detail}",
         }
-
-    # Reporter 不得推翻: LLM 输出的 verdict/severity 一律以 Analyst 产出覆盖
-    final_verdict = verdict
-    final_severity = _normalize_severity(severity, sheet.severity or "MEDIUM")
 
     # requires_approval 硬规则: human_approval 档全 true, 其余保持 schema 安全默认 (true)
     actions = []
@@ -371,6 +376,10 @@ async def reporter_node(state: SecOpsState) -> dict:
         )
     if not actions:
         actions = _fallback_actions(response_mode)
+    # Markdown 正文与结构化返回值必须共用同一判定和审批规则。
+    sheet = sheet.model_copy(update={
+        "verdict": verdict, "severity": severity, "response_actions": actions,
+    })
 
     # 实体缺失时用 classify_ips 结果补齐
     attackers, victims = _classify_entities(state.get("iocs") or {})
@@ -390,15 +399,17 @@ async def reporter_node(state: SecOpsState) -> dict:
 
     fact_sheet = _render_fact_sheet(sheet, response_mode)
     logger.info(
-        f"[Reporter] 报告完成 verdict={final_verdict} severity={final_severity} mode={response_mode}"
+        f"[Reporter] 报告完成 verdict={verdict} severity={severity} mode={response_mode}"
     )
 
     return {
-        "fact_sheet": fact_sheet,
-        "verdict": final_verdict,
+        "fact_sheet": review_banner + fact_sheet,
+        "critic_status": critic_status,
+        "needs_review": needs_review,
+        "verdict": verdict,
         # confidence 原样带回 (校准闭环 join 键; Reporter 只组织不产生置信度)
         "confidence": float(state.get("confidence") or 0.0),
-        "severity": final_severity,
+        "severity": severity,
         "response_mode": response_mode,
         "response_actions": [_format_action(a) for a in actions],
         # 攻击链/漏洞解读透传给 state (LangGraph schema 已显式声明这两个键)

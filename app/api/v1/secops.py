@@ -9,7 +9,10 @@ POST /api/v1/secops/triage
 
 import asyncio
 import json
+import os
+from dataclasses import replace
 from pathlib import Path
+from threading import Lock
 from urllib.parse import urlparse
 from typing import AsyncIterator
 from uuid import uuid4
@@ -118,6 +121,8 @@ async def secops_dialogue_turn(session_id: str, req: DialogueRequest) -> JSONRes
     if not session:
         return JSONResponse(status_code=404, content={"detail": f"研判会话不存在: {session_id}"})
     result = await sec_dialogue.dialogue_turn(session, req.message)
+    if result.get("error") == "session_not_found":
+        return JSONResponse(status_code=404, content={"detail": "会话已删除，本轮未保存"})
     return {
         "session_id": session_id,
         "turns": len(session.turns),
@@ -144,6 +149,8 @@ async def secops_dialogue_close(session_id: str) -> JSONResponse:
     if not session:
         return JSONResponse(status_code=404, content={"detail": "会话不存在"})
     result = await sec_dialogue.close_session(session)
+    if result.get("error") == "session_not_found":
+        return JSONResponse(status_code=404, content={"detail": "会话已删除"})
     return {"session_id": session_id, **result}
 
 
@@ -187,6 +194,8 @@ async def secops_dialogue_image(session_id: str, req: ImageEvidenceRequest) -> J
     if req.message:
         user_input = f"{req.message}\n\n{user_input}"
     result = await sec_dialogue_mod.dialogue_turn(session, user_input)
+    if result.get("error") == "session_not_found":
+        return JSONResponse(status_code=404, content={"detail": "会话已删除，本轮未保存"})
     return {
         "session_id": session_id,
         "extraction": extraction[:1200],
@@ -388,18 +397,71 @@ class DispositionRequest(BaseModel):
     )
     note: str = Field(default="", max_length=2000, description="处置备注 (谁处理的/做了什么)")
     verdict: str = Field(default="", description="最终判定 (可选, 四态; 关联会话报告里带)")
+    request_id: str = Field(default="", max_length=128, pattern=r"^[\w.-]*$",
+                            description="同一次登记重试沿用原编号，修改处置结论使用新编号")
 
 
 # 注意 parents[3]: app/api/v1/secops.py → v1 → api → app → 仓库根
 # (曾写成 parents[2], 处置记录静默落到 app/data/ — 与研判历史分家, 上下文反哺/校准全 join 不到)
 _HISTORY_FILE = Path(__file__).resolve().parents[3] / "data" / "alert_history.jsonl"
+_disposition_lock = Lock()
 
 
 def _append_disposition_history(record: dict) -> None:
     """处置登记落 alert_history.jsonl (disposition 字段)."""
     _HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with _HISTORY_FILE.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    with _HISTORY_FILE.open("ab+") as f:
+        # 上次写入被中断时，保留尾行，避免本次重试与残缺记录拼在一起。
+        prefix = b""
+        if f.tell():
+            f.seek(-1, os.SEEK_END)
+            if f.read(1) != b"\n":
+                prefix = b"\n"
+        f.write(prefix + json.dumps(record, ensure_ascii=False).encode() + b"\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def _register_once(record: dict) -> tuple[dict, bool]:
+    """历史是登记依据，重试只补写关联会话。相同编号不能更换内容或覆盖更新的登记。"""
+    _HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with _disposition_lock, _HISTORY_FILE.open("a+b") as history:
+        if os.name == "posix":
+            import fcntl
+
+            fcntl.flock(history.fileno(), fcntl.LOCK_EX)
+        history.seek(0)
+        latest = matched = None
+        for line in history:
+            if b'"disposition"' not in line:
+                continue
+            try:
+                old = json.loads(line)
+            except (ValueError, UnicodeError):
+                continue
+            if not isinstance(old, dict) or old.get("kind") != "disposition":
+                continue
+            if not isinstance(old.get("disposition"), dict):
+                continue
+            if old.get("session_id") != record["session_id"]:
+                continue
+            if old.get("scope", record["scope"]) != record["scope"]:
+                continue
+            latest = old
+            if record["request_id"] and old.get("request_id") == record["request_id"]:
+                matched = old
+        if matched and matched is not latest:
+            raise HTTPException(409, "该登记已被后续操作更新，请核对最新状态")
+        if latest:
+            previous = latest.get("disposition") or {}
+            same = all(previous.get(k, "") == record["disposition"][k]
+                       for k in ("action", "note", "verdict"))
+            if matched and not same:
+                raise HTTPException(409, "该登记编号已用于其他处置内容")
+            if matched or (same and not record["request_id"]):
+                return latest, True
+        _append_disposition_history(record)
+        return record, False
 
 
 @router.post(
@@ -409,7 +471,7 @@ def _append_disposition_history(record: dict) -> None:
 )
 async def secops_correlation_disposition(cid: str, req: DispositionRequest) -> JSONResponse:
     """关联会话处置登记 (显式路由, 避免 /{session_id}/disposition 通配匹配不到两段路径)."""
-    return _record_disposition(cid, req, correlation=True)
+    return await _record_disposition(cid, req, correlation=True)
 
 
 @router.post(
@@ -424,13 +486,27 @@ async def secops_correlation_disposition(cid: str, req: DispositionRequest) -> J
 )
 async def secops_disposition(session_id: str, req: DispositionRequest) -> JSONResponse:
     # 保留旧入口按前缀分流的行为，显式关联路由也支持历史自定义编号。
-    return _record_disposition(session_id, req, correlation=session_id.startswith("corr-"))
+    return await _record_disposition(session_id, req, correlation=session_id.startswith("corr-"))
 
 
-def _record_disposition(session_id: str, req: DispositionRequest, *, correlation: bool):
+async def _record_disposition(session_id: str, req: DispositionRequest, *, correlation: bool):
+    if not correlation:
+        return await _save_disposition(session_id, req)
+    session = corr.get_session(session_id)
+    if not session:
+        return JSONResponse(status_code=404, content={"detail": "关联会话不存在"})
+    async with session.turn_lock:
+        if corr.get_session(session_id) is not session:
+            return JSONResponse(status_code=404, content={"detail": "关联会话已删除"})
+        return await _save_disposition(session_id, req, session)
+
+
+async def _save_disposition(session_id: str, req: DispositionRequest, session=None):
     now_iso = _time_mod.strftime("%Y-%m-%dT%H:%M:%S", _time_mod.localtime())
     record: dict = {
         "kind": "disposition",
+        "scope": "correlation" if session else "single",
+        "request_id": req.request_id,
         "session_id": session_id,
         "disposition": {
             "action": req.action,
@@ -441,28 +517,36 @@ def _record_disposition(session_id: str, req: DispositionRequest, *, correlation
         "finished_at": now_iso,
     }
 
-    # 关联处置必须写回存在的会话，不能只有历史记录。
-    if correlation:
-        session = corr.get_session(session_id)
-        if session is None:
-            return JSONResponse(status_code=404, content={
-                "detail": f"关联会话不存在: {session_id}"})
-        session.disposition = record["disposition"]
-        corr.save_session(session)
-        if session.report:
-            record["report_verdict"] = session.report.get("verdict", "")
-            record["severity"] = session.report.get("severity", "")
+    if session and session.report:
+        record["report_verdict"] = session.report.get("verdict", "")
+        record["severity"] = session.report.get("severity", "")
 
     try:
-        _append_disposition_history(record)
+        record, replayed = await asyncio.to_thread(_register_once, record)
+    except HTTPException:
+        raise
     except Exception as exc:
         logger.error(f"[secops] 处置登记异常类型为 {type(exc).__name__}")
-        return JSONResponse(status_code=500, content={"detail": "处置历史写入失败，请核对登记状态"})
+        return JSONResponse(status_code=500, content={"detail": "登记结果未确认，请用相同操作重试"})
+
+    receipt = {"session_id": session_id, "request_id": req.request_id,
+               "disposition": record["disposition"], "recorded": True, "replayed": replayed}
+    if session:
+        if corr.get_session(session_id) is not session:
+            return JSONResponse(status_code=409, content={
+                **receipt, "detail": "历史已登记，原关联会话已删除"})
+        if session.disposition != record["disposition"]:
+            try:
+                corr.save_session(replace(session, disposition=record["disposition"]))
+            except OSError:
+                return JSONResponse(status_code=503, content={
+                    **receipt, "detail": "历史已登记，会话未同步，请用相同操作重试"})
+            session.disposition = record["disposition"]
 
     logger.info(
         f"[secops] 处置登记 session={session_id} action={req.action}"
     )
-    return {"session_id": session_id, "disposition": record["disposition"], "recorded": True}
+    return receipt
 
 
 # ============================================================
@@ -542,17 +626,28 @@ async def secops_history_purge(req: HistoryPurgeRequest):
         return JSONResponse(status_code=422, content={"detail": f"未知类别: {bad}"})
     if not req.targets:
         return JSONResponse(status_code=422, content={"detail": "targets 不能为空"})
-    return history_mgmt.purge(
-        targets=req.targets,
-        keep_days=req.keep_days,
-        keep_last=req.keep_last,
-        keep_disposition=req.keep_disposition,
-    )
+    # 清理会重写整个历史文件，不能与后台线程追加处置记录交错。
+    protect_history = "history" in req.targets
+    if protect_history and not _disposition_lock.acquire(blocking=False):
+        return JSONResponse(status_code=409, content={"detail": "正在保存处置登记，请稍后重试清理"})
+    try:
+        return history_mgmt.purge(
+            targets=req.targets,
+            keep_days=req.keep_days,
+            keep_last=req.keep_last,
+            keep_disposition=req.keep_disposition,
+        )
+    finally:
+        if protect_history:
+            _disposition_lock.release()
 
 
 @router.delete("/dialogue/{session_id}", summary="删除单个研判对话会话")
 async def secops_dialogue_delete(session_id: str):
-    ok = sec_dialogue.delete_session(session_id)
+    try:
+        ok = sec_dialogue.delete_session(session_id)
+    except OSError:
+        return JSONResponse(status_code=500, content={"detail": "会话删除失败，请检查存储状态"})
     if not ok:
         return JSONResponse(status_code=404, content={"detail": f"会话不存在: {session_id}"})
     return {"deleted": session_id}
@@ -560,7 +655,10 @@ async def secops_dialogue_delete(session_id: str):
 
 @router.delete("/correlation/{cid}", summary="删除单个关联研判会话")
 async def secops_correlation_delete(cid: str):
-    ok = corr.delete_session(cid)
+    try:
+        ok = corr.delete_session(cid)
+    except OSError:
+        return JSONResponse(status_code=500, content={"detail": "会话删除失败，请检查存储状态"})
     if not ok:
         return JSONResponse(status_code=404, content={"detail": f"会话不存在: {cid}"})
     return {"deleted": cid}

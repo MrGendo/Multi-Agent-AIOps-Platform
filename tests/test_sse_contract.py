@@ -58,7 +58,7 @@ async def test_event_shape_contract(reset_graph_cache):
         [
             {"planner": {"plan": ["step1", "step2"]}},
             {"executor": {"past_steps": [("step1", "ok")], "current_step": "step1"}},
-            {"reporter": {"final_report": "# R"}},
+            {"merger": {"response": "# R", "diagnosis_partial": True}},
         ]
     )
     events = await _collect(aiops_service.stream_diagnose("q", session_id="t1"))
@@ -73,11 +73,15 @@ async def test_event_shape_contract(reset_graph_cache):
 # ============================================================
 # 契约 2/3: start 开头, complete/error 收尾
 # ============================================================
-async def test_stream_starts_and_completes(reset_graph_cache):
+async def test_stream_starts_and_completes(reset_graph_cache, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr(aiops_service.chat_memory, "append_diagnosis_report", AsyncMock())
+    monkeypatch.setattr(aiops_service, "consolidate_diagnosis_report", AsyncMock())
     aiops_service._graph = _FakeGraph(
         [
             {"planner": {"plan": ["s1"]}},
-            {"reporter": {"final_report": "# R"}},
+            {"merger": {"response": "# R"}},
         ]
     )
     events = await _collect(aiops_service.stream_diagnose("q", session_id="t2"))
@@ -86,6 +90,16 @@ async def test_stream_starts_and_completes(reset_graph_cache):
     assert types[0] == "start", types
     assert types[-1] in ("complete", "error"), types
     assert types[-1] == "complete"  # 正常路径必须是 complete
+    assert events[-1]["data"]["outcome"] == "completed"
+    aiops_service.chat_memory.append_diagnosis_report.assert_awaited_once()
+    aiops_service.consolidate_diagnosis_report.assert_called_once()
+
+
+async def test_stream_without_report_fails(reset_graph_cache):
+    aiops_service._graph = _FakeGraph([{"planner": {"plan": ["s1"]}}])
+    events = await _collect(aiops_service.stream_diagnose("q"))
+    assert events[-1]["type"] == "error" and events[-1]["stage"] == "diagnosis_failed"
+    assert not any(event["type"] == "complete" for event in events)
 
 
 # ============================================================

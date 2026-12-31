@@ -14,6 +14,8 @@ from langchain_core.language_models import BaseChatModel
 from loguru import logger
 from pydantic import BaseModel
 
+from app.runtime.budget import invoke_model
+
 T = TypeVar("T", bound=BaseModel)
 
 
@@ -240,7 +242,7 @@ async def ainvoke_structured(
         json_llm = llm
     else:
         json_llm = llm.bind(response_format={"type": "json_object"})
-    resp = await json_llm.ainvoke([json_instruction, *messages])
+    resp = await invoke_model(json_llm, [json_instruction, *messages])
     content = getattr(resp, "content", resp)
     if isinstance(content, list):
         # Anthropic 协议: content 是 block 列表, 取 text 块 (跳过 thinking 块)

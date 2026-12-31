@@ -57,6 +57,16 @@ python scripts/replay_alert_storm.py --requests 32 --rounds 3
 
 目前工作台面向受信任环境。会话隔离不能验证使用者身份。接入多人环境前，需要为历史、回执和管理操作配置身份认证、资源归属及授权。安全设备 Webhook 仍用进程内时间窗口去重，每次实际受理生成新会话编号。上面的数据库去重和重启回放指标适用于 Alertmanager。
 
+### 如何判断结果是否可用
+
+- 专家全部失败时，诊断流以 `error` 结束。缺少部分专家证据、提前停止或步骤校验不可用时，工作台保留部分报告并提示人工复核，返回 `outcome=partial`。后台回执为 `FAILED`，原因是 `partial_diagnosis`。以上情形都跳过处置规划和经验提炼。
+- 网络探测依据工具实际返回值判定。同一端口的重复失败只计一次。后续成功、未知返回格式或相反证据会阻止提前结束。连接失败不能证明目标不存在。
+- Falco 以主机、规则、优先级和事件标识等信息识别重发。无事件标识时使用时间和原始字段等信息。跨主机或严重度升级会触发独立研判。
+- 安全审计最多驳回重研一次。报告字段 `critic_status` 可取 `passed`、`rejected`、`unavailable` 或 `skipped`。出现 `needs_review=true` 时请人工核实，平台不会自动提炼本次研判经验。补充证据后响应模式按最新严重度重新计算。
+- 处置登记可传 `request_id`。相同请求重试复用原登记，修改结论须换新编号。编号冲突返回 409。历史已写入但关联会话未同步时返回 503 和 `recorded=true`，请用相同编号及内容重试。会话仍按文件保存，建议单进程运行。
+- `HARNESS_MAX_TOTAL_MS` 和 `HARNESS_MAX_TOTAL_TOKENS` 分别控制单次诊断、安全单条研判及聊天的时限和累计用量，默认 0 为不限。达到限制时流以 `budget_exceeded` 错误结束。启用用量限制后，模型未返回用量也会停止。用量通常在请求末尾回报，已发出的请求可能超额。
+- 运行 `python scripts/judgment_regression.py --build` 只生成候选。人审后将确认的样本标记为 `reviewed=true` 并移入 `data/golden_set.jsonl`。重放会向指定模型发送样本并可能产生费用。只比较最终四态判定，模型错误或未通过审计单独计为异常。使用 `--score` 可离线检查已有重放结果。
+
 ### 复现工作台回归
 
 使用 Node.js 22 和本机 Chrome。下面仅把测试依赖装入临时目录。浏览器请求由本地测试脚本拦截，返回合成的事件流，无需模型密钥。非标准浏览器路径可通过 `CHROME_PATH` 指定。
@@ -145,7 +155,7 @@ Orchestrator 判定故障跨越网络/数据库两个域，通过 LangGraph `Sen
 ### 六阶段研判流水（决策/执行分离）
 
 ```
-Triage 初筛 ──skip(误报/授权扫描)──► 直接出 benign 报告 (零深查 token)
+Triage 初筛 ──skip(仅 LOW 级噪声)──► 直接出 benign 报告 (零深查 token)
    │investigate
    ▼
 Scout 取证 ──► IOC 正则提取 (IP/hash/域名/CVE/URL) + 异常分 + 威胁情报富化 + MITRE 映射
@@ -157,14 +167,14 @@ Investigator 调查子代理 (执行) ──► 独立 ReAct 循环真实调只�
    │ (dns/ping/http/web_search)    压缩发现回传 — 决策者只看摘要不看原始日志
    └──────────回环 ≤3──────────────► Analyst 复判
    ▼
-Critic 审计 ──► 证据-结论匹配审计 + 注入操纵检测 (fail-open); 驳回回炉 ≤1
+Critic 审计 ──► 检查证据与结论，驳回后最多重研一次，审计不可用时转人工复核
    ▼
 Reporter 报告 ──► FactSheet + 响应分级硬规则 (LOW→observe / MEDIUM→recommend / HIGH·CRITICAL→human_approval)
 ```
 
 ### 核心能力
 
-1. **主流设备原生告警接入**：`POST /api/v1/webhook/security` 自动识别 **Wazuh / Suricata EVE / Falco / 长亭雷池 SafeLine / CEF 通用格式**（NDR/EDR/SIEM/防火墙一类设备）原生 payload 并归一化（含 severity 映射），未识别格式走通用 schema；**入口指纹幂等**（fingerprint 滑动窗口 300s，设备重发/网络重试不重复烧研判流水）。设备侧接入配置（雷池开放 API 拉取 / ossec.conf 集成 / eve.json 搬运脚本 / falco.yaml webhook / CEF rsyslog 转发）见 **[docs/DEVICE_ONBOARDING.md](docs/DEVICE_ONBOARDING.md)**
+1. **主流设备原生告警接入**：`POST /api/v1/webhook/security` 自动识别 **Wazuh / Suricata EVE / Falco / 长亭雷池 SafeLine / CEF 通用格式**（NDR/EDR/SIEM/防火墙一类设备）原生 payload 并归一化（含 severity 映射），未识别格式走通用 schema；**入口指纹幂等**（同一进程内自首次受理起 300 秒，设备重发/网络重试不重复烧研判流水）。设备侧接入配置（雷池开放 API 拉取 / ossec.conf 集成 / eve.json 搬运脚本 / falco.yaml webhook / CEF rsyslog 转发）见 **[docs/DEVICE_ONBOARDING.md](docs/DEVICE_ONBOARDING.md)**
 2. **决策/执行分离 + 调查子代理**：Analyst（决策）置信度不足时写「可执行调查目标」派给 Investigator 子代理，独立 ReAct 循环真实调只读工具（dns/ping/http/web_search）取证后返回压缩发现（结论+关键证据+工具+仍未知）——**决策者只看摘要，原始工具日志不出节点**（上下文不被几十 KB 工具输出淹没；但**全长落服务日志**，事后复核/取证可还原全部调用）
 3. **三层记忆架构**：工作记忆（graph state）/ 短期记忆（对话轮次滚动压缩：>10 轮时早期轮 LLM 压成事实摘要、近 6 条保原文，LLM 失败退化拼接）/ 长期记忆（向量经验库：研判后自动沉淀、同类告警召回）
 4. **对话式告警关联研判（Correlation Chat）**：聊天式逐条粘贴多条告警，每轮 IOC 提取+按需工具取证+关联分析（关联点/下一步建议实时透出）；「生成报告」一键汇总攻击链关联报告（攻击链时间线/告警两两关联依据/MITRE/处置建议），支持复制/导出 .md。真实 E2E：三条跨设备告警（WAF 注入/HIDS 挖矿/NDR C2）渐进研判 suspicious 0.75→0.95 闭环，**单条看全是 suspicious 的告警聚合后升格 CRITICAL 恶意入侵**——Alert Fusion 价值实证

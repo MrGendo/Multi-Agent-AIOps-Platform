@@ -16,10 +16,12 @@ from app.core.llm import get_chat_llm
 from app.core.structured import ainvoke_structured
 from app.runtime.agent_harness import get_agent_harness
 from app.security.state import (
+    AUTO_SAFE_SEVERITIES,
     SEVERITY_MEDIUM,
     VERDICT_BENIGN,
     TriageDecision,
     SecOpsState,
+    verify_replay_model,
 )
 
 # 白名单: LLM 输出非法值时归一
@@ -79,7 +81,7 @@ def _build_triage_messages(alert_text: str) -> list[dict[str, str]]:
         "privilege_escalation | phishing | web_attack | anomaly | unknown\n"
         "- severity: LOW | MEDIUM | HIGH | CRITICAL\n"
         "- key_indicators: 告警中的关键指标 (源 IP/目标资产/账号/行为特征)\n"
-        "- should_investigate: 是否值得继续深度调查. 以下情况设 false — "
+        "- should_investigate: 是否值得继续深度调查. 仅 LOW 且符合以下情况时设 false — "
         "扫描器/监控探针对已知服务的端口探测、健康检查触发 IDS、已知白名单"
         "进程行为、明显重复的已处置告警. 其余一律 true (宁严勿漏)\n"
         "- reason: 一句话初判理由"
@@ -103,9 +105,9 @@ async def triage_node(state: SecOpsState) -> dict:
     alert_text = state.get("input", "")
 
     try:
-        harness = get_agent_harness()
-        router_model = harness.router_model()
+        router_model = state.get("replay_model") or get_agent_harness().router_model()
         llm = get_chat_llm(model=router_model, temperature=0, timeout=30, max_retries=1)
+        verify_replay_model(state, llm)
         decision: TriageDecision = await ainvoke_structured(
             llm=llm,
             schema_cls=TriageDecision,
@@ -129,13 +131,16 @@ async def triage_node(state: SecOpsState) -> dict:
     alert_type = _normalize_alert_type(decision.alert_type)
     severity = _normalize_severity(decision.severity)
     reason = decision.reason or "Triage 未给出理由"
+    investigate = decision.should_investigate or severity not in AUTO_SAFE_SEVERITIES
+    if investigate and not decision.should_investigate:
+        reason = f"{severity} 不可直接跳过，继续调查。初筛理由为{reason}"
 
     logger.info(
         f"[Triage] type={alert_type} severity={severity} "
-        f"investigate={decision.should_investigate} | {reason[:120]}"
+        f"investigate={investigate} | {reason[:120]}"
     )
 
-    if not decision.should_investigate:
+    if not investigate:
         # skip 路径: 直接出 benign 初筛报告, 不烧后续 token
         return {
             "alert_type": alert_type,
@@ -143,6 +148,8 @@ async def triage_node(state: SecOpsState) -> dict:
             "key_indicators": list(decision.key_indicators or []),
             "should_investigate": False,
             "triage_verdict": "skip",
+            "critic_status": "skipped",
+            "needs_review": False,
             "triage_reason": reason,
             "verdict": VERDICT_BENIGN,
             "response_mode": "observe",

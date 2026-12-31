@@ -29,6 +29,7 @@ from loguru import logger
 
 from app.core.metrics import record_tool_call
 from app.core.resilience import get_breaker
+from app.runtime.budget import charge_usage, check_budget
 from app.tools.meta import get_meta
 
 
@@ -128,6 +129,12 @@ async def _invoke_tool(tool: BaseTool, args: Dict[str, Any]) -> str:
         result = await tool.ainvoke(args)
     else:
         result = tool.invoke(args)
+    # MCP 适配器返回文本块列表。保留换行，避免把工具结果转成带转义符的 Python 表示。
+    if isinstance(result, list) and result and all(
+        isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)
+        for block in result
+    ):
+        return "\n".join(block["text"] for block in result)
     return result if isinstance(result, str) else str(result)
 
 
@@ -141,6 +148,7 @@ async def _safe_invoke_tool(
     - 工具抛错 → record_failure 后转成 "[执行失败: ...]" 字符串, 不让 gather 整批挂掉
     - 结果超长 → 按 ToolMeta.max_result_chars 截断
     """
+    check_budget()
     name = tool_call["name"]
     meta = get_meta(name)
     breaker = get_breaker(name)
@@ -287,6 +295,7 @@ async def run_parallel_agent(
 
     # ===== ReAct loop =====
     for round_idx in range(max_iters):
+        check_budget()
         # 用 astream 替代 ainvoke, 把 token 经 emit_stream 推给 aiops_service,
         # 让前端在等待期间看到模型正在生成. 工具调用的 tool_calls 也会在
         # accumulated chunk 的最后一帧给出, 和 ainvoke 等价.
@@ -304,6 +313,7 @@ async def run_parallel_agent(
                     await emit_stream({"type": "step_token", "content": text})
         except Exception:
             # 流式失败, 回退到一次性 ainvoke (保底, 比如 DeepSeek thinking mode 要回传 reasoning_content)
+            check_budget()
             acc = await bound_llm.ainvoke(messages)
 
         ai_msg = acc if isinstance(acc, AIMessage) else AIMessage(
@@ -335,6 +345,8 @@ async def run_parallel_agent(
             if model_name:
                 payload["model"] = model_name
             await emit_stream(payload)
+        else:
+            charge_usage({})
 
         raw_calls = getattr(ai_msg, "tool_calls", None) or []
         normalized = [tc for tc in (_normalize_tool_call(c) for c in raw_calls) if tc]

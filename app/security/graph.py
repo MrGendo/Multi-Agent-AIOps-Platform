@@ -77,7 +77,8 @@ async def scout_node(state: SecOpsState) -> dict:
     anomaly_score = compute_anomaly_score(iocs, text)
 
     # 情报富化 (fail-soft, 内部已捕获异常)
-    intel_snippets = await enrich_iocs(iocs)
+    # 回归基线只使用固定输入，避免重放历史事件时触发外部查询或真实调查。
+    intel_snippets = [] if state.get("replay_model") else await enrich_iocs(iocs)
 
     # MITRE: alert_type 静态映射 + 告警文本中的技术 ID
     mitre = map_mitre(state.get("alert_type", "unknown"), text)
@@ -151,7 +152,8 @@ def route_after_triage(state: SecOpsState) -> Literal["scout", "__end__"]:
 def route_after_analyst(state: SecOpsState) -> Literal["investigator", "critic"]:
     """置信度不足且有调查目标且未超回环上限 → 派调查子代理; 否则进 Critic."""
     if (
-        state.get("investigation_pending")
+        not state.get("replay_model")
+        and state.get("investigation_pending")
         and (state.get("investigation_needs") or "")
         and float(state.get("confidence") or 0.0) < CONFIDENCE_THRESHOLD
         and int(state.get("loop_count") or 0) < MAX_INVESTIGATION_LOOPS
@@ -160,14 +162,19 @@ def route_after_analyst(state: SecOpsState) -> Literal["investigator", "critic"]
     return "critic"
 
 
-def route_after_critic(state: SecOpsState) -> Literal["analyst", "reporter"]:
+def route_after_critic(state: SecOpsState) -> Literal["retry_analyst", "reporter"]:
     """驳回且未超重试上限 → 回 Analyst 重研判; 否则进 Reporter."""
     if (
-        not state.get("critic_passed", True)
+        state.get("critic_status") == "rejected"
         and int(state.get("critic_retry_count") or 0) < MAX_CRITIC_RETRIES
     ):
-        return "analyst"
+        return "retry_analyst"
     return "reporter"
+
+
+def retry_analyst(state: SecOpsState) -> dict:
+    """仅在驳回回路计数，避免把低置信度触发的调查算作审计重试。"""
+    return {"critic_retry_count": state.get("critic_retry_count", 0) + 1}
 
 
 # ============================================================
@@ -182,6 +189,7 @@ def build_secops_graph():
     workflow.add_node("analyst", analyst_node)
     workflow.add_node("investigator", investigator_node)
     workflow.add_node("critic", sec_critic_node)
+    workflow.add_node("retry_analyst", retry_analyst)
     workflow.add_node("reporter", reporter_node)
 
     workflow.add_edge(START, "triage")
@@ -200,8 +208,9 @@ def build_secops_graph():
     workflow.add_conditional_edges(
         "critic",
         route_after_critic,
-        {"analyst": "analyst", "reporter": "reporter"},
+        {"retry_analyst": "retry_analyst", "reporter": "reporter"},
     )
+    workflow.add_edge("retry_analyst", "analyst")
     workflow.add_edge("reporter", END)
 
     return workflow.compile()

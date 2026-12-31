@@ -18,6 +18,8 @@ import asyncio
 from contextvars import ContextVar
 from typing import Any, Dict, Optional
 
+from app.runtime.budget import charge_usage
+
 _sink_var: ContextVar[Optional["asyncio.Queue[Dict[str, Any]]"]] = ContextVar(
     "executor_stream_sink", default=None
 )
@@ -55,6 +57,8 @@ async def emit(event: Dict[str, Any]) -> None:
     global _miss_count, _emit_count
     from loguru import logger  # 放函数内避免循环 import
 
+    if event.get("type") == "usage":
+        charge_usage(event)
     q = _sink_var.get()
     if q is None:
         _miss_count += 1

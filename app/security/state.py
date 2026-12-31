@@ -22,6 +22,7 @@ VERDICT_BENIGN = "benign"            # 误报 / 正常业务行为
 VERDICT_SUSPICIOUS = "suspicious"    # 可疑, 建议持续观察或人工复核
 VERDICT_MALICIOUS = "malicious"      # 恶意, 建议立即处置
 VERDICT_INCONCLUSIVE = "inconclusive" # 证据不足, 无法判定
+VALID_VERDICTS = (VERDICT_BENIGN, VERDICT_SUSPICIOUS, VERDICT_MALICIOUS, VERDICT_INCONCLUSIVE)
 
 SEVERITY_LOW = "LOW"
 SEVERITY_MEDIUM = "MEDIUM"
@@ -82,6 +83,7 @@ class SecOpsState(TypedDict, total=False):
     """
 
     input: str
+    replay_model: str  # 仅评测脚本传入，重放时只使用固定告警与本地规则
     session_id: str
     domain: str
     domain_confidence: float
@@ -102,6 +104,7 @@ class SecOpsState(TypedDict, total=False):
 
     confidence: float
     assessment: str
+    verdict_reason: str
     loop_count: int
     investigation_steps: Annotated[List[dict], operator.add]
 
@@ -114,7 +117,9 @@ class SecOpsState(TypedDict, total=False):
     investigation_findings: Annotated[List[str], operator.add]  # 子代理返回的压缩发现
 
     critic_passed: bool
+    critic_status: str  # passed / rejected / unavailable / skipped
     critic_feedback: str
+    needs_review: bool  # 最终报告仍需人工复核
 
     verdict: str
     response_mode: str
@@ -125,6 +130,15 @@ class SecOpsState(TypedDict, total=False):
     attack_chain: List[dict]
     vuln_explains: List[dict]
     error: str
+
+
+def verify_replay_model(state: SecOpsState, llm: object) -> None:
+    """本地模型回退可能覆盖指定模型，不能用另一模型的结果给评测打分。"""
+    expected = state.get("replay_model")
+    if expected:
+        actual = getattr(llm, "model_name", None) or getattr(llm, "model", None)
+        if actual != expected:
+            raise ValueError("重放模型与指定模型不符，请检查本地模型回退配置")
 
 
 # ============================================================
@@ -173,7 +187,7 @@ class TriageDecision(BaseModel):
     should_investigate: bool = Field(
         default=True,
         description=(
-            "是否值得继续调查. 扫描器噪声/健康检查误报/已知白名单等明显误报设 false, "
+            "是否值得继续调查. 仅 LOW 且为扫描器噪声/健康检查误报/已知白名单等明显误报设 false, "
             "直接出 benign 报告不烧 token (诚实止损纪律在安全域的对应物)."
         ),
     )

@@ -29,8 +29,7 @@ async def critic_node(state: PlanExecuteState) -> PlanExecuteState:
     """对最后一次执行结果进行校验。"""
     past_steps = state.get("past_steps", [])
     if not past_steps:
-        # 没有执行过任何步骤，直接通过
-        return {"critic_passed": True, "critic_feedback": ""}
+        return _unavailable("没有可审查的执行步骤")
         
     last_step, last_result = past_steps[-1]
     
@@ -53,7 +52,7 @@ async def critic_node(state: PlanExecuteState) -> PlanExecuteState:
     ]
     
     try:
-        # 客户端构造也纳入异常保护: key 缺失/本地 LLM 不可用时默认放行, 不阻塞诊断流程
+        # 客户端构造和调用失败时仍可展示证据，但不能声称校验通过。
         llm = get_chat_llm(model=model, temperature=0, timeout=15, max_retries=1)
         decision = await ainvoke_structured(
             llm=llm,
@@ -62,9 +61,8 @@ async def critic_node(state: PlanExecuteState) -> PlanExecuteState:
             model_name=model
         )
     except Exception as e:
-        logger.warning(f"[Critic] LLM 评审失败，默认放行: {e}")
-        # 如果 LLM 异常，为了不阻塞流程，默认放行
-        return {"critic_passed": True, "critic_feedback": ""}
+        logger.warning(f"[Critic] 未完成步骤校验: {type(e).__name__}")
+        return _unavailable("步骤校验不可用，需要人工复核")
         
     logger.info(f"[Critic] 评审完成: passed={decision.is_passed}, feedback={decision.feedback}")
     
@@ -78,4 +76,12 @@ async def critic_node(state: PlanExecuteState) -> PlanExecuteState:
         "critic_passed": decision.is_passed,
         "critic_feedback": decision.feedback if not decision.is_passed else "",
         "transition_history": [transition]
+    }
+
+
+def _unavailable(reason: str) -> PlanExecuteState:
+    return {
+        "critic_passed": None,
+        "critic_feedback": "",
+        "transition_history": [make_transition("critic", "CRITIC_UNAVAILABLE", reason)],
     }
