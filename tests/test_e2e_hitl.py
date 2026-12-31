@@ -15,7 +15,8 @@ from __future__ import annotations
 from typing import List
 
 import pytest
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.tools import tool
 
 import app.services.aiops_service as service
 import app.agents.critic as critic_mod
@@ -37,7 +38,12 @@ class NoopLLM:
         return self
 
     async def astream(self, messages):  # noqa: ANN001
-        yield AIMessage(content="指标已采集")
+        if isinstance(messages[-1], ToolMessage):
+            yield AIMessage(content="内存使用率 97%")
+        else:
+            yield AIMessage(content="", tool_calls=[
+                {"name": "get_local_cpu_memory", "args": {}, "id": "memory"}
+            ])
 
     async def ainvoke(self, messages):  # noqa: ANN001
         return AIMessage(content="指标已采集")
@@ -46,6 +52,13 @@ class NoopLLM:
 @pytest.fixture()
 def hitl_e2e(monkeypatch):
     noop = NoopLLM()
+
+    @tool
+    async def get_local_cpu_memory() -> str:
+        """返回固定主机快照，不访问真实主机。"""
+        return "## 本机 CPU / 内存\n\n- CPU 总使用率: 20%\n- 内存使用率: 97%"
+
+    monkeypatch.setattr(executor_mod, "get_all_tools", lambda: [get_local_cpu_memory])
 
     async def fake_critic(**kw):
         return critic_mod.CriticDecision(is_passed=True, feedback="OK")
@@ -65,6 +78,8 @@ def hitl_e2e(monkeypatch):
         )
 
     async def fake_remediation(**kw):
+        assert "内存使用率 97%" in kw["messages"][-1]["content"]
+        assert "根因: 内存泄漏" not in kw["messages"][-1]["content"]
         # 这次给出可自愈方案 → route_after_remediation 会进 action_executor
         return RemediationPlan(
             has_remediation=True, plan_text="重启 order-worker 容器并观察 5 分钟"
@@ -94,6 +109,34 @@ def hitl_e2e(monkeypatch):
 
 
 CFG = {"recursion_limit": 60, "configurable": {"thread_id": "hitl-1"}}
+
+
+async def test_rejected_probe_then_text_retry_cannot_trigger_plan(hitl_e2e, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    readings = [
+        AIMessage(content="", tool_calls=[{"name": "get_local_cpu_memory", "args": {}, "id": "cpu"}]),
+        ToolMessage(content="## 本机 CPU / 内存\n- 内存使用率: 97%",
+                    name="get_local_cpu_memory", tool_call_id="cpu"),
+        AIMessage(content="内存异常"),
+    ]
+    runner = AsyncMock(side_effect=[{"messages": readings}, {"messages": [AIMessage(content="无法复现")]}])
+    reviewer = AsyncMock(side_effect=[
+        critic_mod.CriticDecision(is_passed=False, feedback="目标不符"),
+        critic_mod.CriticDecision(is_passed=True, feedback="OK"),
+    ])
+    planner = AsyncMock()
+    monkeypatch.setattr(executor_mod, "run_parallel_agent", runner)
+    monkeypatch.setattr(critic_mod, "ainvoke_structured", reviewer)
+    monkeypatch.setattr(remediation_mod, "ainvoke_structured", planner)
+    events = [event async for event in service.stream_diagnose("内存占用告警")]
+    assert runner.await_count == reviewer.await_count == 2
+    report, = [e["data"] for e in events if e["type"] == "report"]
+    assert report["analysis"]["status"] == "insufficient"
+    assert not report["analysis"]["evidence"]
+    assert events[-1]["data"]["outcome"] == "partial"
+    planner.assert_not_called()
+    service.consolidate_diagnosis_report.assert_not_called()
 
 
 async def test_hitl_interrupt_then_approve(hitl_e2e):
@@ -154,6 +197,10 @@ async def test_resume_outcome_and_replay(hitl_e2e, approved, outcome):
     assert result[-1]["data"]["outcome"] == outcome
     assert any(e["stage"] == "action_" + outcome for e in result)
     assert service.consolidate_diagnosis_report.call_count == 1
+    data = next(e["data"] for e in first if e["type"] == "report")
+    refs = data["analysis"]["hypotheses"][0]["support"]
+    assert refs and f"[{refs[0]}]" in data["report"]
+    assert service.consolidate_diagnosis_report.call_args.kwargs["evidence_ids"] == tuple(refs)
     again = await run(True)
     assert again[-1]["stage"] == "approval_unavailable" and again[-1]["type"] == "error"
     assert not any(e["type"] == "report" for e in again)

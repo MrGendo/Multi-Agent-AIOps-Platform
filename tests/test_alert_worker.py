@@ -259,13 +259,20 @@ async def test_history_failure_does_not_retry(monkeypatch):
 async def test_planner_failure_no_approval(monkeypatch):
     from app.agents import remediation_planner
     from app.agents.graph import route_after_remediation
+    from app.agents.verification import assess
 
     async def broken(**kwargs):
         raise RuntimeError("规划失败")
 
     monkeypatch.setattr(remediation_planner, "get_chat_llm", lambda **kwargs: object())
     monkeypatch.setattr(remediation_planner, "ainvoke_structured", broken)
-    output = await remediation_planner.remediation_planner_node({"response": "已有诊断"})
+    # 无证据时会在规划前短路，此处必须提供可核实的异常，才能覆盖规划失败分支。
+    analysis = assess([{
+        "id": "E0123456789ab", "tool": "get_local_cpu_memory", "skill": "generic_oncall",
+        "step": 1, "target": "local", "metric": "cpu_percent", "signal": "abnormal",
+        "status": "ok", "summary": "CPU 使用率 97%",
+    }])
+    output = await remediation_planner.remediation_planner_node({"response": "已有诊断", "analysis": analysis})
     assert route_after_remediation(output) != "action_executor"
     events = [e async for e in aiops_service._convert_node_event("remediation_planner", output)]
     assert [e["type"] for e in events] == ["error"]

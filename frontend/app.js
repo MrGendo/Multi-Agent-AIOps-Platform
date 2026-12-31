@@ -634,6 +634,87 @@ function setText(id, v) {
     if (el) el.textContent = v;
 }
 
+function renderDiagnosisAnalysis(analysis) {
+    if (!analysis || !Array.isArray(analysis.evidence)) return null;
+    const panel = document.createElement("details");
+    panel.className = "diagnosis-analysis";
+    const add = (parent, tag, text) => {
+        const node = document.createElement(tag);
+        node.textContent = text;
+        parent.appendChild(node);
+        return node;
+    };
+    const grid = document.createElement("div");
+    grid.className = "analysis-grid";
+    const findings = add(grid, "div", "");
+    const rows = add(grid, "div", "");
+    const entries = new Map();
+    for (const item of analysis.evidence) {
+        if (!item?.id || typeof item.id !== "string" || entries.has(item.id)) continue;
+        const row = add(rows, "div", "");
+        row.className = "observation";
+        row.tabIndex = -1;
+        entries.set(item.id, row);
+        const state = item.status === "ok"
+            ? ({ abnormal: "观测异常", healthy: "观测正常" })[item.signal] || "未定性"
+            : ({ failed: "工具失败", circuit_open: "熔断跳过", denied: "未授权" })[item.status] || "状态未知";
+        add(row, "code", item.id);
+        add(row, "strong", state);
+        add(row, "span", item.summary);
+        const step = Number.isInteger(item.step) ? `第 ${item.step} 步` : "";
+        add(row, "small", [item.skill, step, item.tool, item.target].filter(Boolean).join(" · "));
+    }
+
+    // 引用仅在本次报告内解析，不将模型返回的编号当作选择器、链接或 HTML。
+    function references(parent, label, ids) {
+        if (!Array.isArray(ids) || !ids.length) return;
+        const line = add(parent, "div", label);
+        line.className = "observation-refs";
+        for (const id of new Set(ids)) {
+            const target = entries.get(id);
+            if (!target) {
+                add(line, "span", "引用未匹配");
+                continue;
+            }
+            const button = add(line, "button", id);
+            button.type = "button";
+            button.setAttribute("aria-label", `查看${label} ${id}`);
+            button.onclick = () => {
+                target.focus({ preventScroll: true });
+                target.scrollIntoView({ block: "center" });
+            };
+        }
+    }
+
+    const status = analysis.status === "conflicted" ? "存在冲突，需复核"
+        : analysis.status === "supported" && entries.size ? "有证据支持，待验证" : "证据不足";
+    const summary = add(panel, "summary", `根因假设与证据 · ${entries.size} 条观测`);
+    add(summary, "strong", status);
+    const follow = analysis.follow_up;
+    const note = { performed: "已补查", failed: "补查失败", unavailable: "无法补查" }[follow?.status];
+    if (note) add(findings, "p", [note, follow.skill].filter(Boolean).join(" · "));
+    if (Array.isArray(analysis.conflicts)) {
+        for (const item of analysis.conflicts) {
+            references(findings, item?.resolved ? "已复核冲突" : "未解决冲突", item?.ids);
+        }
+    }
+
+    // 沿用后端按证据强度给出的顺序，支持证据不等于已确认根因。
+    const hypotheses = Array.isArray(analysis.hypotheses) ? analysis.hypotheses.filter(h => h?.title) : [];
+    if (!hypotheses.length) add(findings, "p", "暂无可排序的根因假设，请补充现场观测。");
+    hypotheses.forEach((h, i) => {
+        const row = add(findings, "div", "");
+        const label = h.status === "contested" ? "有争议" : h.status === "supported" ? "有支持证据" : "待验证";
+        add(row, "h3", `${i + 1}. ${h.title} · ${label}`);
+        references(row, "支持证据", h.support);
+        references(row, "反证", h.against);
+        if (h.next_check) add(row, "p", "建议核查 · " + h.next_check);
+    });
+    if (!entries.size) rows.remove();
+    panel.appendChild(grid);
+    return panel;
+}
+
 function showAiopsReport() {
     document.getElementById("aiops-monitor").classList.add("hidden");
     const rep = document.getElementById("aiops-report");
@@ -1241,7 +1322,7 @@ async function startAiops(approved) {
             if (resume && ev.type === "complete" && !["simulated", "declined", "skipped"].includes(ev.data?.outcome)) {
                 throw new Error("未收到审批结果，请核对原报告");
             }
-            handleAiopsEvent(ev, planEl, stepsEl, reportEl, statusEl);
+            handleAiopsEvent(ev, planEl, stepsEl, reportEl, statusEl, resume);
         });
         if (!resume) reportEl.querySelectorAll(".hitl-actions button").forEach(b => b.disabled = false);
     } catch (e) {
@@ -1267,7 +1348,7 @@ async function startAiops(approved) {
     }
 }
 
-function handleAiopsEvent(ev, planEl, stepsEl, reportEl, statusEl) {
+function handleAiopsEvent(ev, planEl, stepsEl, reportEl, statusEl, resume) {
     const t = ev.type;
     const d = ev.data || {};
 
@@ -1443,7 +1524,11 @@ function handleAiopsEvent(ev, planEl, stepsEl, reportEl, statusEl) {
     } else if (t === "report") {
         showAiopsReport();
         currentReport = (d.report || "").trim();
+        // 审批回包只更新处置记录，同一会话保留原证据和展开状态。
+        const analysis = resume && !d.analysis ? reportEl.querySelector(".diagnosis-analysis")
+            : renderDiagnosisAnalysis(d.analysis);
         reportEl.innerHTML = renderMarkdown(currentReport);
+        if (analysis) reportEl.prepend(analysis);
         statusEl.textContent = "报告已生成";
         setText("mon-stream-hint", "已完成");
         renderTrace();

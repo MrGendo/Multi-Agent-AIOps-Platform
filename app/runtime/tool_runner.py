@@ -141,6 +141,7 @@ async def _invoke_tool(tool: BaseTool, args: Dict[str, Any]) -> str:
 async def _safe_invoke_tool(
     tool: BaseTool,
     tool_call: Dict[str, Any],
+    *, hide_details: bool = False,
 ) -> ToolMessage:
     """异常隔离 + 结果截断 + 熔断保护, 返回标准化 ToolMessage.
 
@@ -177,8 +178,9 @@ async def _safe_invoke_tool(
         content = await _invoke_tool(tool, tool_call["args"])
     except Exception as exc:
         breaker.record_failure()
-        logger.warning(f"[ParallelAgent] tool {name!r} 执行失败: {type(exc).__name__}: {exc}")
-        content = f"[执行失败: {type(exc).__name__}: {exc}]"
+        # 工具异常可能携带请求地址和认证信息，只记录类型。
+        logger.warning(f"[ParallelAgent] tool {name!r} 执行失败: {type(exc).__name__}")
+        content = f"[执行失败: {type(exc).__name__}]"
     else:
         breaker.record_success()
     elapsed_ms = (time.perf_counter() - started) * 1000
@@ -202,24 +204,24 @@ async def _safe_invoke_tool(
         f"safe={meta.concurrency_safe} read_only={meta.read_only} "
         f"elapsed={elapsed_ms:.0f}ms result_chars={len(content)}"
     )
-    # 把工具调用事件旁路给 aiops_service, 前端"诊断监控"面板会实时展示.
-    # args + result 预览: 供前端流程图节点点击查看输入输出 (超长截断防 SSE 膻肿).
-    import json as _json
-
-    try:
-        args_preview = _json.dumps(tool_call.get("args") or {}, ensure_ascii=False)[:800]
-    except Exception:
-        args_preview = str(tool_call.get("args"))[:800]
-    await emit_stream({
+    event = {
         "type": "tool_call",
         "name": name,
         "elapsed_ms": int(elapsed_ms),
         "read_only": bool(meta.read_only),
         "result_chars": len(content),
         "status": status,
-        "args": args_preview,
-        "result_preview": content[:1500],
-    })
+    }
+    # 冲突复测只公开执行状态，调用参数与原始结果仅供当前任务本地解析。
+    if not hide_details:
+        import json
+
+        try:
+            event["args"] = json.dumps(tool_call.get("args") or {}, ensure_ascii=False)[:800]
+        except (TypeError, ValueError):
+            event["args"] = ""
+        event["result_preview"] = content[:1500]
+    await emit_stream(event)
 
     return ToolMessage(content=content, tool_call_id=tool_call["id"], name=name)
 

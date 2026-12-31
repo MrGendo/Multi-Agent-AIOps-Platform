@@ -16,7 +16,7 @@
 """
 
 from functools import lru_cache
-from typing import Any, List, Optional
+from typing import List, Optional
 
 from langchain_core.documents import Document
 from langchain_milvus import Milvus
@@ -25,6 +25,14 @@ from pymilvus import MilvusClient, connections
 
 from app.config import settings
 from app.core.embedding import get_embeddings
+
+# 旧历史记录核验状态未知，新参考也只供路由使用。两者都不能进入 SOP 检索。
+EXPERIENCE_REFERENCE = "experience_db_reference"
+_AI_EXPERIENCES = ("experience_db", EXPERIENCE_REFERENCE)
+
+
+def _knowledge_only(docs: List[Document]) -> List[Document]:
+    return [doc for doc in docs if doc.metadata.get("source") not in _AI_EXPERIENCES]
 
 
 @lru_cache(maxsize=1)
@@ -107,10 +115,11 @@ def safe_similarity_search(
     k = k or settings.rag_top_k
     try:
         store = get_vector_store()
-        kwargs: dict[str, Any] = {"k": k}
+        # 在取 top-k 前排除自动经验，避免它们挤掉真正的知识库文档。
+        expr = f"source not in {list(_AI_EXPERIENCES)}"
         if filter:
-            kwargs["expr"] = filter
-        return store.similarity_search(query, **kwargs)
+            expr = f"({filter}) and {expr}"
+        return _knowledge_only(store.similarity_search(query, k=k, expr=expr))
     except Exception as e:
         # collection 不存在 / Milvus 暂时不可用 / 维度不匹配 等
         logger.warning(f"similarity_search 失败 (返回空): {type(e).__name__}: {e}")
@@ -173,7 +182,8 @@ async def advanced_search(
                 refresh_bm25_index()
             except Exception as e:
                 logger.warning(f"[advanced_search] BM25 lazy build 失败: {type(e).__name__}: {e}")
-        candidates = hybrid_search(query, vector_docs, k=retrieve_k)
+        # BM25 由全量集合构建，不会继承向量检索的过滤表达式。
+        candidates = _knowledge_only(hybrid_search(query, vector_docs, k=retrieve_k)) or vector_docs
 
     # ---------- Step 3: Rerank 精排 ----------
     if use_rerank and len(candidates) > final_k:

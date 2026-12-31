@@ -92,7 +92,8 @@ async def test_stream_starts_and_completes(reset_graph_cache, monkeypatch):
     assert types[-1] == "complete"  # 正常路径必须是 complete
     assert events[-1]["data"]["outcome"] == "completed"
     aiops_service.chat_memory.append_diagnosis_report.assert_awaited_once()
-    aiops_service.consolidate_diagnosis_report.assert_called_once()
+    # 旧版事件缺少可核验引用，仍允许会话内追问，不能自动提炼为跨会话经验。
+    aiops_service.consolidate_diagnosis_report.assert_not_called()
 
 
 async def test_stream_without_report_fails(reset_graph_cache):

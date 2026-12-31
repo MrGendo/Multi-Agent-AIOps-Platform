@@ -27,6 +27,8 @@ from loguru import logger
 
 from app.agents import build_aiops_graph
 from app.agents.stream_sink import set_sink
+from app.agents.evidence import begin_probe_capture
+from app.agents.verification import render_findings
 from app.runtime.budget import budgeted_stream
 from app.runtime.agent_harness import HarnessUsageStats, get_agent_harness
 import app.services.chat_memory as chat_memory
@@ -103,6 +105,7 @@ async def stream_diagnose(
 
         async def _graph_runner() -> None:
             set_sink(token_queue)
+            begin_probe_capture()
             config = {
                 "configurable": {"thread_id": session_id},
                 "recursion_limit": harness.graph_recursion_limit()
@@ -195,10 +198,17 @@ async def stream_diagnose(
                                         await chat_memory.append_diagnosis_report(
                                             report_text, session_id=session_id
                                         )
-                                        # Phase 3: 异步触发经验提炼
-                                        asyncio.create_task(
-                                            consolidate_diagnosis_report(session_id, query, report_text)
-                                        )
+                                        analysis = node_output.get("analysis") or {}
+                                        if analysis.get("status") == "supported":
+                                            ids = tuple(dict.fromkeys(
+                                                eid for h in analysis["hypotheses"]
+                                                if h["status"] == "supported" for eid in h["support"]
+                                            ))
+                                            if ids:
+                                                asyncio.create_task(consolidate_diagnosis_report(
+                                                    session_id, query, render_findings(analysis),
+                                                    evidence_ids=ids,
+                                                ))
                                     except Exception as exc:
                                         logger.warning(
                                             f"[aiops] 诊断报告缓存/经验提炼触发失败 session={session_id}: "
@@ -410,6 +420,7 @@ async def _convert_node_event(
             "partial_diagnosis" if partial else "report_generated",
             message="诊断不完整，请人工复核" if partial else "多专家会诊结束，已生成最终报告",
             report=response,
+            analysis=node_output.get("analysis"),
         )
 
     # 其他未识别节点忽略 (例如内部节点)

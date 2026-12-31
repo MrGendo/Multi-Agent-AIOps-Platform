@@ -67,6 +67,22 @@ python scripts/replay_alert_storm.py --requests 32 --rounds 3
 - `HARNESS_MAX_TOTAL_MS` 和 `HARNESS_MAX_TOTAL_TOKENS` 分别控制单次诊断、安全单条研判及聊天的时限和累计用量，默认 0 为不限。达到限制时流以 `budget_exceeded` 错误结束。启用用量限制后，模型未返回用量也会停止。用量通常在请求末尾回报，已发出的请求可能超额。
 - 运行 `python scripts/judgment_regression.py --build` 只生成候选。人审后将确认的样本标记为 `reviewed=true` 并移入 `data/golden_set.jsonl`。重放会向指定模型发送样本并可能产生费用。只比较最终四态判定，模型错误或未通过审计单独计为异常。使用 `--score` 可离线检查已有重放结果。
 
+### 如何核对运维诊断的依据
+
+在工作台报告上方展开「根因假设与证据」，点击支持证据或反证编号，查看对应的专家、步骤、工具和读数。SSE 的 `report.data.analysis` 提供同一份结构化数据。预检短路和旧报告可能没有该字段。证据面板使用目标别名，原有执行详情仍可能包含工具输入或输出，转发前请检查内容。
+
+| `analysis.status` | 判断依据 | 后续处理 |
+| --- | --- | --- |
+| `supported` | 有异常观测且没有相反读数 | 仅代表调查方向有依据。专家完整返回、步骤校验通过后，才可评估是否提出模拟处置方案 |
+| `conflicted` | 同一目标同一指标既有正常又有异常观测 | 保留全部读数，人工核对采样时间和状态变化，跳过规划和经验提炼 |
+| `insufficient` | 仅有正常读数、不可识别的返回、探测失败或模型文字 | 补充现场观测，跳过规划和经验提炼 |
+
+当前支持主机 CPU、内存、磁盘使用率，TCP 连接、DNS 解析、HTTP 状态码、丢包率和容器状态。相同读数重复出现不会增加权重。CPU 与内存均有异常证据时优先检查共同原因。未适配的工具输出仍可用于专家分析，不能单独支持处置规划。
+
+出现冲突时，每轮最多复测一次。只允许原样复用本轮已执行的本机 CPU 与内存、磁盘、端口连接或 DNS 查询，并重新检查权限、预算和熔断状态。单次复测最多等待 8 秒。复测成功也不会清除原有反证。
+
+运行 `python -m pytest tests/test_diagnosis_baseline.py -v` 可离线回放 [28 个合成样本](tests/fixtures/aiops_diagnosis.json)，检查首选调查方向、冲突、转人工和引用完整性。通过率只衡量固定输入下的规则行为，真实故障诊断准确率仍需现场标注验证。
+
 ### 复现工作台回归
 
 使用 Node.js 22 和本机 Chrome。下面仅把测试依赖装入临时目录。浏览器请求由本地测试脚本拦截，返回合成的事件流，无需模型密钥。非标准浏览器路径可通过 `CHROME_PATH` 指定。
@@ -129,8 +145,8 @@ Orchestrator 判定故障跨越网络/数据库两个域，通过 LangGraph `Sen
 
 1. **精准分发与防重复的多专家并行会诊**
    针对复杂的跨域故障，系统能**并发**拉起网络、数据库、主机等多个专门领域的独立专家（Agent）分别诊断。为防止资源浪费与操作重叠，系统在路由侧实现了极严苛的“防过度扇出”机制（绝大多数单点故障只唤醒 1 个最核心专家）。
-2. **“经验大脑”双路检索机制 (Dual-RAG)**
-   告警发生的第一时间，系统不会盲目排查，而是从 Milvus 向量数据库并行唤醒两路记忆：一是标准的运维手册/SOP（静态知识），二是该系统过往真实排障留下的成功案例报告（动态实战经验），从而实现“越用越聪明”。
+2. **操作手册与历史参考分开检索**
+   路由器可参考带证据编号的旧报告选择专家。通用检索和操作手册检索排除自动提炼的运维经验，避免模型将历史假设当成本次事实。
 3. **动态沙箱编程 (Dynamic Code Sandbox)**
    工具不足时可在受限子进程中运行 Python 探测脚本。资源上限和规则检查的效果依赖宿主平台，部署时应另外配置文件、网络与凭据隔离。
 4. **运行时凭据注入 (SecretVault)**
@@ -234,9 +250,12 @@ flowchart TD
             C1 -->|放行| RP[Replanner 宏观裁定]
             RP -->|需补充证据| EX
         end
-        RP --> M[Merger 汇编·Debate 裁决]
-        E2 --> M
-        M --> RM[Remediation Planner 自愈规划]
+        RP --> V[核查观测与冲突，按需只读复测]
+        E2 --> V
+        V --> M[Merger 汇总报告与证据引用]
+        M -->|有支持证据且流程完整| RM[Remediation Planner 自愈规划]
+        M -.->|完整报告的观测与引用| REF[未经人工核验的历史参考]
+        REF -.-> RAG
         RM -->|"HITL 人工审批"| AE[Action Executor 模拟执行]
     end
 
@@ -257,7 +276,8 @@ flowchart TD
         CORR --> DSP
     end
 
-    AE --> OUT2[SSE 推送前端 + 经验提炼入库]
+    M --> OUT2[SSE 推送前端]
+    AE --> OUT2
     REP --> OUT2
     CONS -.->|同类告警下次召回| RAG
 ```
@@ -291,9 +311,9 @@ flowchart TD
   - 传入历史执行列表，由 LLM 输出 `is_finished: bool` 及剩余 `plan`。
   - **代码级防抖**：代码中强行判断 LLM 吐出的新 `plan` 字符串前 20 个字符是否与刚完成的探测步骤高度雷同，如果是则强制拦截删除，打破大模型由于过于谨慎而造成的同一工具无限循环重试的怪圈。
 
-#### 6. Merger (冲突解决与信息汇编)
-- **核心作用**：所有的专家子图收敛（Join）的终点。汇总各个专家提交的片面报告，消除互相矛盾的信息。
-- **底层实现**：接收 LangGraph 并行分支归集的 `expert_reports: Annotated[List[str], operator.add]` 状态字段。使用最高级别的推理模型综合全文证据，利用 Pydantic 约束生成包含“现象、证据、根因、建议”的最终统一 Markdown 报告。
+#### 6. 证据核查与报告汇总
+
+专家子图分别提交报告与工具观测。`verify_observations` 按目标和测量项核查冲突、排列调查方向。`Merger` 将服务端生成的证据引用与模型推断分开展示。缺失证据、相反读数和未完成的校验均需人工核查。
 
 ---
 
@@ -306,8 +326,7 @@ flowchart TD
 - **传输过程**：
   1. FastAPI 的 `/api/v1/aiops/diagnose` 接收字符串格式的 `query`。
   2. 系统提取 `query` 送入 DashScope 的 Embedding 模型，转换为 1024 维的高维浮点数组。
-  3. 携带该向量请求后端的 `Milvus` 服务，执行 Hybrid Search（混合检索）。
-- **输出形态**：Milvus 返回一组 Top-K 的 Markdown 文本字符串，形如 `{"content": "历史案例：C盘占满通常由于 docker/overlay2 导致...", "metadata": {"source": "experience_db"}}`，即为上下文（Context）。
+  3. 路由器仅从 Milvus 的 `experience_db_reference` 来源检索带引用的历史参考，最多取两份不同报告的片段。没有可用参考时继续分派专家。
 
 ### 阶段 2：统筹路由分配 (Orchestrator -> Send API)
 - **输入数据**：`query` + `Context` + 系统的全局专家花名册（String）。
@@ -329,19 +348,20 @@ flowchart TD
 
 ### 阶段 4：前端映射与信息融合 (State -> SSE -> Frontend & Merger)
 - **实时传输 (SSE)**：在上述每一个节点产出结果的一瞬间，后端的 `aiops_service.py` 都会使用 `yield` 关键字通过异步生成器抛出一个字典形如 `{"type": "step_complete", "stage": "step_executed", "message": "完成第 1 步"}`。前端 EventSource 实时捕获并按时间线渲染卡片。
-- **图汇编流向**：各专家执行终结后，LangGraph 的底座自动将所有专家的 `response` 字段使用 `operator.add` 叠加到全局 State 的 `expert_reports` 列表中，传输至 `Merger` 节点汇总。
+- LangGraph 归集各专家的 `expert_reports` 和 `evidence`，核查后由 `Merger` 输出带引用的报告。
 
 ### 阶段 5：经验沉淀 (Merger -> Consolidation Worker -> Milvus)
-- 最终的排障报告展示给用户后，后端的 `consolidation_worker.py` 会默默发起一个独立异步任务。
-- **数据处理**：将最终长达几千字的 Markdown 报告精简提取为“故障模式特征词”与“解决方案”的稠密结构。
-- **入库操作**：重新调用 Embedding 将这段核心经验转化为向量，写入 Milvus 的 `experience_db` 中，完成数据链路的最后一块内化拼图。
+
+完整诊断只把问题和服务端生成的核查依据交给异步提炼任务。任务核对报告引用与本轮支持证据的编号，拒绝无有效引用的报告和带有虚构编号的提炼结果。每个片段均保留引用和「未经人工核验」标记。系统没有人工验收数据源，不会将模拟执行或模型总结自动升级为已恢复的案例。
+
+新记录沿用现有 Milvus 集合，使用 `source=experience_db_reference`。旧版 `experience_db` 的核验状态未知，保留原数据，停止自动召回。无需修改表结构或迁移历史记录。
 
 ## 功能特性
 
 - **多专家并行协作 (Orchestrator-Experts)**：从单体模型演进为集群调度，支持多维故障（如 CPU与网络同时异常）的并行诊断，大幅缩短时延。
 - **领域技能库 (Skill Registry)**：7 个领域专家技能（主机/网络/容器/半导体/数据库/K8s + 强制兜底），LLM 菜单式路由精准选派；技能卡可在前端展开完整 Playbook。
 - **探测与复核**。受限子进程运行探针，Critic 复核执行结果并可要求重试。
-- **长期记忆与经验内化**：内置异步 `Consolidation Worker`，诊断完毕后自动提炼底层根因并反哺 Milvus 经验库，实现经验沉淀。
+- **历史参考**。异步提炼带引用的故障观测和待核查建议，仅供后续专家分派参考。
 - **Plan-Execute-Replan 流程**：基于局部专家的内部严密闭环，支持基于真实回传证据的动态计划调整。
 - **RAG 知识库融合**：使用 DashScope Embedding + Milvus，支持 OnCall SOP、开源 Prometheus 告警语料以及动态历史经验检索。
 - **实时 MCP 工具服务**：接入系统信息、网络诊断、Windows 日志、Docker、半导体 SECS/GEM 仿真探针等工具服务。
