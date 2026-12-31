@@ -151,3 +151,30 @@ async def test_missing_usage_stops_metered_run_but_not_default(monkeypatch):
     assert "未返回用量" in (await collect(run()))[-1]["message"]
     monkeypatch.setattr(settings, "harness_max_total_tokens", 0)
     assert await collect(run()) == [{"type": "complete"}]
+
+
+@pytest.mark.parametrize("spent,retried", [(11, False), (None, False), (8, True)])
+async def test_interrupted_stream_counts_usage_before_retry(spent, retried):
+    from app.runtime.tool_runner import run_parallel_agent
+
+    def message(usage):
+        tokens = {"input_tokens": usage, "output_tokens": 0, "total_tokens": usage}
+        return AIMessage(content="片段", usage_metadata=tokens if usage else None)
+
+    async def stream(messages):
+        yield message(spent)
+        raise OSError("合成断流")
+
+    llm = Mock(astream=stream, ainvoke=AsyncMock(return_value=message(2)))
+    llm.bind_tools.return_value = llm
+
+    @budgeted_stream
+    async def run():
+        await run_parallel_agent(llm=llm, tools=[SimpleNamespace(name="read")],
+                                 system_prompt="", inputs={"messages": []})
+        yield {"type": "complete"}
+
+    events = await collect(run())
+    assert llm.ainvoke.await_count == int(retried)
+    assert events[-1]["stage"] == "budget_exceeded"
+    assert events[-1]["data"]["total_tokens"] == (spent or 0) + (2 if retried else 0)
